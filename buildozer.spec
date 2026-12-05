@@ -5,7 +5,7 @@ package.domain = org.alpispiu
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
 version = 1.0
-requirements = python3,kivy==2.3.0,yt-dlp,ffmpeg,openssl,certifi
+requirements = python3==3.11.6,kivy==2.3.0,yt-dlp,ffmpeg,openssl,certifi
 orientation = portrait
 fullscreen = 0
 
