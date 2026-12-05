@@ -7,6 +7,7 @@ from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
 from kivy.graphics import Color, Line, RoundedRectangle
+from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.gridlayout import GridLayout
@@ -17,7 +18,6 @@ from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 import yt_dlp
 
-# Pastikan stdout/stderr aman di Android
 if sys.stdout is None:
   sys.stdout = open(os.devnull, 'w')
 if sys.stderr is None:
@@ -26,19 +26,29 @@ if sys.stderr is None:
 Window.clearcolor = (0.06, 0.06, 0.08, 1)
 
 
-class SilentLogger:
+class LiveLogger:
+
+  def __init__(self, status_callback):
+    self.status_callback = status_callback
 
   def debug(self, msg):
-    pass
+    if '[download]' in msg or '[Merger]' in msg or 'ffmpeg' in msg.lower():
+      clean = re.sub(r'\x1b\[[0-9;]*m', '', msg).strip()
+      if clean:
+        self.status_callback(clean[:65])
 
   def info(self, msg):
-    pass
+    clean = re.sub(r'\x1b\[[0-9;]*m', '', msg).strip()
+    if clean:
+      self.status_callback(clean[:65])
 
   def warning(self, msg):
     pass
 
   def error(self, msg):
-    pass
+    clean = re.sub(r'\x1b\[[0-9;]*m', '', msg).strip()
+    if clean:
+      self.status_callback(f'Error: {clean[:65]}')
 
 
 class ModernCard(BoxLayout):
@@ -46,17 +56,19 @@ class ModernCard(BoxLayout):
   def __init__(self, bg_color=(0.11, 0.11, 0.14, 1), **kwargs):
     super().__init__(**kwargs)
     self.orientation = 'vertical'
-    self.padding = [16, 14, 16, 14]
-    self.spacing = 10
+    self.padding = [dp(16), dp(14), dp(16), dp(14)]
+    self.spacing = dp(10)
     self.size_hint_y = None
     self.bind(minimum_height=self.setter('height'))
 
     with self.canvas.before:
       Color(*bg_color)
-      self.rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[16])
+      self.rect = RoundedRectangle(
+          pos=self.pos, size=self.size, radius=[dp(14)]
+      )
       Color(0.22, 0.22, 0.28, 0.7)
       self.border = Line(
-          rounded_rectangle=(self.x, self.y, self.width, self.height, 16),
+          rounded_rectangle=(self.x, self.y, self.width, self.height, dp(14)),
           width=1.1,
       )
 
@@ -70,19 +82,19 @@ class ModernCard(BoxLayout):
         self.y,
         self.width,
         self.height,
-        16,
+        dp(14),
     )
 
 
 class RoundedButton(Button):
 
-  def __init__(self, btn_color=(0.88, 0.16, 0.22, 1), radius=14, **kwargs):
+  def __init__(self, btn_color=(0.88, 0.16, 0.22, 1), radius=12, **kwargs):
     super().__init__(**kwargs)
     self.background_normal = ''
     self.background_down = ''
     self.background_color = (0, 0, 0, 0)
     self.btn_color = btn_color
-    self.radius = radius
+    self.radius = dp(radius)
 
     with self.canvas.before:
       self.color_inst = Color(*self.btn_color)
@@ -107,15 +119,15 @@ class StyledInput(TextInput):
     super().__init__(**kwargs)
     self.background_normal = ''
     self.background_active = ''
-    self.background_color = (0.16, 0.16, 0.20, 1)
-    self.foreground_color = (0.95, 0.95, 0.97, 1)
+    self.background_color = (0.16, 0.16, 0.21, 1)
+    self.foreground_color = (0.96, 0.96, 0.98, 1)
     self.hint_text_color = (0.50, 0.50, 0.58, 1)
     self.cursor_color = (0.92, 0.20, 0.25, 1)
-    self.padding = [14, 12, 14, 12]
     self.font_size = '15sp'
     self.multiline = False
     self.size_hint_y = None
-    self.height = 46
+    self.height = dp(52)
+    self.padding = [dp(14), dp(15), dp(14), dp(10)]
 
 
 class YTClipperPro(App):
@@ -128,20 +140,20 @@ class YTClipperPro(App):
     root = ScrollView(do_scroll_x=False)
     main_box = BoxLayout(
         orientation='vertical',
-        padding=[18, 22, 18, 28],
-        spacing=16,
+        padding=[dp(16), dp(20), dp(16), dp(28)],
+        spacing=dp(14),
         size_hint_y=None,
     )
     main_box.bind(minimum_height=main_box.setter('height'))
 
     # --- HEADER ---
     header = BoxLayout(
-        orientation='vertical', size_hint_y=None, height=62, spacing=2
+        orientation='vertical', size_hint_y=None, height=dp(58), spacing=dp(2)
     )
     title_lbl = Label(
         text='[b][color=#ff3344]YT[/color] CLIPPER PRO[/b]',
         markup=True,
-        font_size='24sp',
+        font_size='23sp',
         halign='left',
         valign='middle',
     )
@@ -149,7 +161,7 @@ class YTClipperPro(App):
 
     sub_lbl = Label(
         text='Unduh & Potong Video YouTube Presisi Tinggi',
-        font_size='13sp',
+        font_size='12sp',
         color=(0.60, 0.62, 0.68, 1),
         halign='left',
         valign='middle',
@@ -167,19 +179,17 @@ class YTClipperPro(App):
         font_size='12sp',
         color=(0.75, 0.77, 0.82, 1),
         size_hint_y=None,
-        height=20,
+        height=dp(20),
         halign='left',
     )
     lbl_url.bind(size=lbl_url.setter('text_size'))
     card_url.add_widget(lbl_url)
 
-    self.url_input = StyledInput(
-        hint_text='https://youtube.com/watch?v=...'
-    )
+    self.url_input = StyledInput(hint_text='https://youtu.be/...')
     card_url.add_widget(self.url_input)
 
     btn_row = BoxLayout(
-        orientation='horizontal', spacing=10, size_hint_y=None, height=40
+        orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(42)
     )
     btn_paste = RoundedButton(
         text='TEMPEL LINK',
@@ -205,7 +215,7 @@ class YTClipperPro(App):
     card_url.add_widget(btn_row)
     main_box.add_widget(card_url)
 
-    # --- KARTU 2: PEMOTONG DURASI (TRIM) ---
+    # --- KARTU 2: PEMOTONG DURASI ---
     card_time = ModernCard()
     lbl_time = Label(
         text='[b]POTONG DURASI (OPSIONAL)[/b]',
@@ -213,22 +223,22 @@ class YTClipperPro(App):
         font_size='12sp',
         color=(0.75, 0.77, 0.82, 1),
         size_hint_y=None,
-        height=20,
+        height=dp(20),
         halign='left',
     )
     lbl_time.bind(size=lbl_time.setter('text_size'))
     card_time.add_widget(lbl_time)
 
     time_grid = GridLayout(
-        cols=2, spacing=12, size_hint_y=None, height=72
+        cols=2, spacing=dp(12), size_hint_y=None, height=dp(76)
     )
-    start_col = BoxLayout(orientation='vertical', spacing=4)
+    start_col = BoxLayout(orientation='vertical', spacing=dp(4))
     lbl_s = Label(
         text='Mulai (MM:SS)',
         font_size='12sp',
         color=(0.6, 0.62, 0.68, 1),
         size_hint_y=None,
-        height=18,
+        height=dp(18),
         halign='left',
     )
     lbl_s.bind(size=lbl_s.setter('text_size'))
@@ -236,13 +246,13 @@ class YTClipperPro(App):
     start_col.add_widget(lbl_s)
     start_col.add_widget(self.start_input)
 
-    end_col = BoxLayout(orientation='vertical', spacing=4)
+    end_col = BoxLayout(orientation='vertical', spacing=dp(4))
     lbl_e = Label(
         text='Selesai (MM:SS)',
         font_size='12sp',
         color=(0.6, 0.62, 0.68, 1),
         size_hint_y=None,
-        height=18,
+        height=dp(18),
         halign='left',
     )
     lbl_e.bind(size=lbl_e.setter('text_size'))
@@ -259,7 +269,7 @@ class YTClipperPro(App):
         font_size='11sp',
         color=(0.52, 0.54, 0.60, 1),
         size_hint_y=None,
-        height=18,
+        height=dp(18),
         halign='left',
     )
     hint_time.bind(size=hint_time.setter('text_size'))
@@ -274,13 +284,15 @@ class YTClipperPro(App):
         font_size='12sp',
         color=(0.75, 0.77, 0.82, 1),
         size_hint_y=None,
-        height=20,
+        height=dp(20),
         halign='left',
     )
     lbl_fmt.bind(size=lbl_fmt.setter('text_size'))
     card_fmt.add_widget(lbl_fmt)
 
-    fmt_grid = GridLayout(cols=2, spacing=10, size_hint_y=None, height=96)
+    fmt_grid = GridLayout(
+        cols=2, spacing=dp(10), size_hint_y=None, height=dp(96)
+    )
     options = [
         ('1080p', 'MP4 • 1080p FHD'),
         ('720p', 'MP4 • 720p HD'),
@@ -308,12 +320,12 @@ class YTClipperPro(App):
     # --- TOMBOL UTAMA ---
     self.dl_btn = RoundedButton(
         text='MULAI UNDUH SEKARANG',
-        font_size='16sp',
+        font_size='15sp',
         bold=True,
         btn_color=(0.90, 0.15, 0.22, 1),
         radius=14,
         size_hint_y=None,
-        height=56,
+        height=dp(54),
     )
     self.dl_btn.bind(on_press=self.start_download)
     main_box.add_widget(self.dl_btn)
@@ -321,16 +333,16 @@ class YTClipperPro(App):
     # --- KARTU 4: STATUS & PROGRESS ---
     card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
     self.progress_bar = ProgressBar(
-        max=100, value=0, size_hint_y=None, height=10
+        max=100, value=0, size_hint_y=None, height=dp(10)
     )
     card_status.add_widget(self.progress_bar)
 
     self.status_label = Label(
         text='Siap. Hasil tersimpan di folder Download/YTClipper.',
-        font_size='13sp',
+        font_size='12sp',
         color=(0.75, 0.78, 0.85, 1),
         size_hint_y=None,
-        height=44,
+        height=dp(44),
         halign='center',
         valign='middle',
     )
@@ -386,14 +398,26 @@ class YTClipperPro(App):
       return parts[0] * 3600 + parts[1] * 60 + parts[2]
     return int(parts[0])
 
+  def log_to_ui(self, msg):
+    Clock.schedule_once(lambda dt: self.set_live_text(msg))
+
+  def set_live_text(self, text):
+    if self.dl_btn.disabled:
+      self.status_label.text = text
+      self.status_label.color = (0.40, 0.75, 1.0, 1)
+
   def progress_hook(self, d):
     if d['status'] == 'downloading':
-      pct_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_percent_str', '0%')).strip()
-      speed_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_speed_str', '')).strip()
+      pct_str = re.sub(
+          r'\x1b\[[0-9;]*m', '', d.get('_percent_str', '0%')
+      ).strip()
+      speed_str = re.sub(
+          r'\x1b\[[0-9;]*m', '', d.get('_speed_str', '')
+      ).strip()
       try:
         pct_val = float(pct_str.replace('%', ''))
       except Exception:
-        pct_val = 0
+        pct_val = 25
       Clock.schedule_once(
           lambda dt: self.set_progress(
               pct_val, f'Mengunduh: {pct_str} ({speed_str})'
@@ -402,7 +426,7 @@ class YTClipperPro(App):
     elif d['status'] == 'finished':
       Clock.schedule_once(
           lambda dt: self.set_progress(
-              95, 'Menggabungkan audio & video (FFmpeg)...'
+              92, 'Menggabungkan & memotong video (FFmpeg)...'
           )
       )
 
@@ -429,8 +453,8 @@ class YTClipperPro(App):
     self.dl_btn.disabled = True
     self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
     self.dl_btn.text = 'SEDANG MEMPROSES...'
-    self.progress_bar.value = 5
-    self.update_status('Menghubungkan ke server YouTube...', False)
+    self.progress_bar.value = 10
+    self.update_status('Mengambil info video dari YouTube...', False)
 
     threading.Thread(
         target=self.run_ytdlp,
@@ -449,7 +473,10 @@ class YTClipperPro(App):
     ydl_opts = {
         'outtmpl': os.path.join(base_dir, '%(title)s.%(ext)s'),
         'noplaylist': True,
-        'logger': SilentLogger(),
+        'socket_timeout': 20,
+        'retries': 3,
+        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+        'logger': LiveLogger(self.log_to_ui),
         'noprogress': False,
         'progress_hooks': [self.progress_hook],
     }
@@ -463,14 +490,18 @@ class YTClipperPro(App):
       }]
     elif fmt == '1080p':
       ydl_opts['format'] = (
-          'bestvideo[height<=1080]+bestaudio/best[height<=1080]'
+          'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]'
       )
       ydl_opts['merge_output_format'] = 'mp4'
     elif fmt == '480p':
-      ydl_opts['format'] = 'bestvideo[height<=480]+bestaudio/best[height<=480]'
+      ydl_opts['format'] = (
+          'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]'
+      )
       ydl_opts['merge_output_format'] = 'mp4'
     else:
-      ydl_opts['format'] = 'bestvideo[height<=720]+bestaudio/best[height<=720]'
+      ydl_opts['format'] = (
+          'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]'
+      )
       ydl_opts['merge_output_format'] = 'mp4'
 
     if start and end:
@@ -484,6 +515,7 @@ class YTClipperPro(App):
               )
           )
           return
+        self.log_to_ui(f'Memotong segmen {start} - {end} via FFmpeg...')
         ydl_opts['download_ranges'] = lambda info_dict, ydl: [{
             'start_time': s_sec,
             'end_time': e_sec,
