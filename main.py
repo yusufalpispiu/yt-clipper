@@ -146,7 +146,6 @@ class YTClipperPro(App):
     )
     main_box.bind(minimum_height=main_box.setter('height'))
 
-    # --- HEADER ---
     header = BoxLayout(
         orientation='vertical', size_hint_y=None, height=dp(58), spacing=dp(2)
     )
@@ -171,7 +170,6 @@ class YTClipperPro(App):
     header.add_widget(sub_lbl)
     main_box.add_widget(header)
 
-    # --- KARTU 1: LINK YOUTUBE ---
     card_url = ModernCard()
     lbl_url = Label(
         text='[b]TAUTAN VIDEO[/b]',
@@ -215,7 +213,6 @@ class YTClipperPro(App):
     card_url.add_widget(btn_row)
     main_box.add_widget(card_url)
 
-    # --- KARTU 2: PEMOTONG DURASI ---
     card_time = ModernCard()
     lbl_time = Label(
         text='[b]POTONG DURASI (OPSIONAL)[/b]',
@@ -276,7 +273,6 @@ class YTClipperPro(App):
     card_time.add_widget(hint_time)
     main_box.add_widget(card_time)
 
-    # --- KARTU 3: PILIHAN KUALITAS ---
     card_fmt = ModernCard()
     lbl_fmt = Label(
         text='[b]FORMAT & RESOLUSI[/b]',
@@ -317,7 +313,6 @@ class YTClipperPro(App):
     card_fmt.add_widget(fmt_grid)
     main_box.add_widget(card_fmt)
 
-    # --- TOMBOL UTAMA ---
     self.dl_btn = RoundedButton(
         text='MULAI UNDUH SEKARANG',
         font_size='15sp',
@@ -330,7 +325,6 @@ class YTClipperPro(App):
     self.dl_btn.bind(on_press=self.start_download)
     main_box.add_widget(self.dl_btn)
 
-    # --- KARTU 4: STATUS & PROGRESS ---
     card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
     self.progress_bar = ProgressBar(
         max=100, value=0, size_hint_y=None, height=dp(10)
