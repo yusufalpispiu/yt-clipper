@@ -8,12 +8,24 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    container:
-      image: ghcr.io/kivy/buildozer:latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Buildozer and Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+          pip install --upgrade pip
+          pip install buildozer cython==0.29.36 virtualenv
+          # Tambal bug build-tools 38.0.0rc1 agar memakai versi stabil 34.0.0
+          sed -i 's/build_tools_versions\[0\]/"34.0.0"/g' $(python -c "import buildozer, os; print(os.path.dirname(buildozer.__file__))")/targets/android.py
 
       - name: Build APK with Buildozer
         run: |
