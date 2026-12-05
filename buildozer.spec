@@ -13,6 +13,7 @@ android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,MANA
 android.api = 33
 android.minapi = 24
 android.ndk = 25b
+android.build_tools = 33.0.2
 android.accept_sdk_license = True
 android.archs = arm64-v8a
 android.allow_backup = True
