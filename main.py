@@ -297,7 +297,7 @@ class YTClipperPro(App):
         ('1080p', 'MP4 • 1080p FHD'),
         ('720p', 'MP4 • 720p HD'),
         ('480p', 'MP4 • 480p Hemat'),
-        ('mp3', 'MP3 • Audio 192k'),
+        ('m4a', 'M4A • Audio Jernih'),
     ]
     for key, label_txt in options:
       is_active = key == self.selected_format
@@ -426,7 +426,7 @@ class YTClipperPro(App):
     elif d['status'] == 'finished':
       Clock.schedule_once(
           lambda dt: self.set_progress(
-              92, 'Menggabungkan & memotong video (FFmpeg)...'
+              92, 'Menggabungkan & memotong media (FFmpeg)...'
           )
       )
 
@@ -481,12 +481,12 @@ class YTClipperPro(App):
         'progress_hooks': [self.progress_hook],
     }
 
-    if fmt == 'mp3':
-   ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
-   ydl_opts['postprocessors'] = [{
-       'key': 'FFmpegExtractAudio',
-       'preferredcodec': 'm4a',
-   }]
+    if fmt == 'm4a':
+      ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
+      ydl_opts['postprocessors'] = [{
+          'key': 'FFmpegExtractAudio',
+          'preferredcodec': 'm4a',
+      }]
     elif fmt == '1080p':
       ydl_opts['format'] = (
           'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]'
