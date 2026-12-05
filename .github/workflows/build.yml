@@ -23,12 +23,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
           pip install --upgrade pip
-          pip install buildozer cython==0.29.36 virtualenv
+          pip install buildozer cython==0.29.36 virtualenv packaging
           python3 -c '
           import buildozer, os
           path = os.path.join(os.path.dirname(buildozer.__file__), "targets", "android.py")
           txt = open(path).read()
-          txt = txt.replace("sorted(available_v_build_tools)[-1]", "Version(\"34.0.0\")")
+          txt = txt.replace("sorted(available_v_build_tools)[-1]", "__import__(\"packaging.version\").version.Version(\"34.0.0\")")
           txt = txt.replace("38.0.0rc1", "34.0.0")
           open(path, "w").write(txt)
           '
