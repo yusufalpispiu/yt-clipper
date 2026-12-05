@@ -482,12 +482,11 @@ class YTClipperPro(App):
     }
 
     if fmt == 'mp3':
-      ydl_opts['format'] = 'bestaudio/best'
-      ydl_opts['postprocessors'] = [{
-          'key': 'FFmpegExtractAudio',
-          'preferredcodec': 'mp3',
-          'preferredquality': '192',
-      }]
+   ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
+   ydl_opts['postprocessors'] = [{
+       'key': 'FFmpegExtractAudio',
+       'preferredcodec': 'm4a',
+   }]
     elif fmt == '1080p':
       ydl_opts['format'] = (
           'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]'
