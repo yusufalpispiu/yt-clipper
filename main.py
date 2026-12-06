@@ -866,7 +866,6 @@ class YTClipperProAI(App):
             'skip_download': True,
             'ignore_no_formats_error': True,
             'check_formats': False,
-            'source_address': '0.0.0.0',
             'writesubtitles': True,
             'writeautomaticsub': True,
             'subtitleslangs': ['id', 'en'],
@@ -1058,11 +1057,7 @@ class YTClipperProAI(App):
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
         except Exception as e:
-            raw_err = str(e)
-            if 'Failed to resolve' in raw_err or 'HTTPSConnection' in raw_err:
-                err_msg = 'Koneksi internet/DNS terputus. Cek kuota/sinyal HP lalu coba lagi.'
-            else:
-                err_msg = raw_err[:135]
+            err_msg = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:135]
             Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_msg}'))
 
     def fail_ai_ui(self, msg):
@@ -1266,12 +1261,29 @@ class YTClipperProAI(App):
             self._ffmpeg_ass_supported = False
         return self._ffmpeg_ass_supported
 
+    def run_ffmpeg_encode(self, in_args, filter_args, map_args, final_path):
+        cmd = [
+            'ffmpeg', '-y',
+            *in_args,
+            *filter_args,
+            *map_args,
+            '-c:v', 'libx264',
+            '-preset', 'ultrafast',
+            '-crf', '23',
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac',
+            '-b:a', '128k',
+            '-movflags', '+faststart',
+            final_path
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return proc.returncode == 0 and os.path.exists(final_path)
+
     def fetch_timed_subtitles(self, url, offset_sec=0, end_sec=None):
         ydl_opts = {
             'skip_download': True,
             'ignore_no_formats_error': True,
             'check_formats': False,
-            'source_address': '0.0.0.0',
             'writesubtitles': True,
             'writeautomaticsub': True,
             'subtitleslangs': ['id', 'en'],
@@ -1655,7 +1667,6 @@ class YTClipperProAI(App):
                 'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).50s.%(ext)s'),
                 'noplaylist': True,
                 'overwrites': True,
-                'source_address': '0.0.0.0',
                 'socket_timeout': 25,
                 'retries': 2,
                 'format': fmt_str,
@@ -1694,11 +1705,7 @@ class YTClipperProAI(App):
                             pass
 
         if last_error is not None:
-            raw_err = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))
-            if 'Failed to resolve' in raw_err or 'HTTPSConnection' in raw_err:
-                err_clean = 'Koneksi internet/DNS terputus. Cek kuota/sinyal HP lalu coba lagi.'
-            else:
-                err_clean = raw_err[:135]
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))[:135]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
             return
 
