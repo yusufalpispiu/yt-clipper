@@ -24,7 +24,7 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Install Buildozer and Patch SDK Bug
+      - name: Install Buildozer and Patch Config
         run: |
           sudo apt-get update
           sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
@@ -37,6 +37,9 @@ jobs:
           txt = txt.replace("sorted(available_v_build_tools)[-1]", "__import__(\"packaging.version\").version.Version(\"34.0.0\")")
           txt = txt.replace("38.0.0rc1", "34.0.0")
           open(path, "w").write(txt)
+          spec = open("buildozer.spec").read()
+          spec = spec.replace("python33.11.6", "python3==3.11.6").replace("hostpython33.11.6", "hostpython3==3.11.6")
+          open("buildozer.spec", "w").write(spec)
           '
 
       - name: Build APK with Buildozer
@@ -48,3 +51,4 @@ jobs:
         with:
           name: YT-Clipper-APK
           path: bin/*.apk
+          
