@@ -3,12 +3,10 @@ import os
 import re
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, 'w')
@@ -16,199 +14,39 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w')
 
 _orig_getaddrinfo = socket.getaddrinfo
-_dns_cache = {}
-_dns_lock = threading.Lock()
-
-_EMERGENCY_IPV6 = {
-    'www.youtube.com': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
-    'youtube.com': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
-    'm.youtube.com': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
-    'youtu.be': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
-    'youtubei.googleapis.com': ['2404:6800:4003:c00::5f'],
-    'www.googleapis.com': ['2404:6800:4003:c00::5f'],
-    'generativelanguage.googleapis.com': ['2404:6800:4003:c00::5f'],
-}
-
-_EMERGENCY_IPS = {
-    'www.youtube.com': ['142.250.190.78', '172.217.194.91'],
-    'youtube.com': ['142.250.190.78', '172.217.194.91'],
-    'm.youtube.com': ['142.250.190.78', '172.217.194.91'],
-    'youtu.be': ['142.250.190.78', '172.217.194.91'],
-    'youtubei.googleapis.com': ['142.250.190.74', '172.217.194.95'],
-    'www.googleapis.com': ['142.250.190.74', '172.217.194.95'],
-    'generativelanguage.googleapis.com': ['142.250.190.74', '172.217.194.95'],
-}
 
 
-def _ipv4_to_nat64(ipv4):
+def _android_native_resolve(host, port, family=0, type=0, proto=0, flags=0):
     try:
-        p = [int(x) for x in ipv4.split('.')]
-        if len(p) == 4:
-            return f'64:ff9b::{p[0]:02x}{p[1]:02x}:{p[2]:02x}{p[3]:02x}'
-    except Exception:
-        pass
-    return None
-
-
-def _udp_dns_query(hostname, dns_server='8.8.8.8', qtype=1, timeout=2.5):
-    try:
-        txid = os.urandom(2)
-        qname = b''.join(
-            bytes([len(part)]) + part.encode('ascii')
-            for part in hostname.strip('.').split('.') if part
-        ) + b'\x00'
-        packet = txid + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + qname + qtype.to_bytes(2, 'big') + b'\x00\x01'
-
-        fam = socket.AF_INET6 if ':' in dns_server else socket.AF_INET
-        sock = socket.socket(fam, socket.SOCK_DGRAM)
-        sock.settimeout(timeout)
-        try:
-            sock.sendto(packet, (dns_server, 53))
-            resp, _ = sock.recvfrom(1024)
-        finally:
-            sock.close()
-
-        if len(resp) < 12 or resp[:2] != txid:
-            return []
-
-        qdcount = int.from_bytes(resp[4:6], 'big')
-        ancount = int.from_bytes(resp[6:8], 'big')
-        pos = 12
-
-        def _skip_name(buf, offset):
-            n = len(buf)
-            while offset < n:
-                length = buf[offset]
-                if length == 0:
-                    return offset + 1
-                if (length & 0xC0) == 0xC0:
-                    return offset + 2
-                offset += 1 + length
-            return n
-
-        for _ in range(qdcount):
-            pos = _skip_name(resp, pos) + 4
-
-        ips = []
-        for _ in range(ancount):
-            if pos >= len(resp):
-                break
-            pos = _skip_name(resp, pos)
-            if pos + 10 > len(resp):
-                break
-            rtype = int.from_bytes(resp[pos:pos + 2], 'big')
-            rdlength = int.from_bytes(resp[pos + 8:pos + 10], 'big')
-            pos += 10
-            if rtype == 1 and rdlength == 4 and pos + 4 <= len(resp):
-                ips.append((socket.AF_INET, socket.inet_ntoa(resp[pos:pos + 4])))
-            elif rtype == 28 and rdlength == 16 and pos + 16 <= len(resp):
-                ips.append((socket.AF_INET6, socket.inet_ntop(socket.AF_INET6, resp[pos:pos + 16])))
-            pos += rdlength
-        return ips
+        from jnius import autoclass
+        InetAddress = autoclass('java.net.InetAddress')
+        addrs = InetAddress.getAllByName(host)
+        results = []
+        for addr in addrs:
+            ip = addr.getHostAddress()
+            if not ip:
+                continue
+            fam = socket.AF_INET6 if ':' in ip else socket.AF_INET
+            if family not in (0, socket.AF_UNSPEC) and fam != family:
+                continue
+            results.extend(_orig_getaddrinfo(ip, port, fam, type, proto, flags))
+        return results
     except Exception:
         return []
 
 
-def _resolve_dual_stack(hostname):
-    now = time.time()
-    host_l = hostname.lower().strip('.')
-    with _dns_lock:
-        cached = _dns_cache.get(host_l)
-        if cached and (now - cached[0]) < 600:
-            return cached[1]
-
-    found = []
-    dns_servers = ('2001:4860:4860::8888', '2606:4700:4700::1111', '8.8.8.8', '1.1.1.1', '9.9.9.9')
-    for dns_ip in dns_servers:
-        v6_res = _udp_dns_query(host_l, dns_ip, qtype=28, timeout=2.0)
-        v4_res = _udp_dns_query(host_l, dns_ip, qtype=1, timeout=2.0)
-        if v6_res or v4_res:
-            found.extend(v6_res)
-            for fam, ip4 in v4_res:
-                nat64 = _ipv4_to_nat64(ip4)
-                if nat64:
-                    found.append((socket.AF_INET6, nat64))
-                found.append((fam, ip4))
-            break
-
-    if not found:
-        ctx = ssl._create_unverified_context()
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=ctx)
-        )
-        doh_urls = [
-            f'https://[2606:4700:4700::1111]/dns-query?name={host_l}&type=AAAA',
-            f'https://[2606:4700:4700::1111]/dns-query?name={host_l}&type=A',
-            f'https://1.1.1.1/dns-query?name={host_l}&type=AAAA',
-            f'https://1.1.1.1/dns-query?name={host_l}&type=A',
-            f'https://8.8.8.8/resolve?name={host_l}&type=A',
-        ]
-        for url in doh_urls:
-            try:
-                req = urllib.request.Request(
-                    url,
-                    headers={'Accept': 'application/dns-json', 'User-Agent': 'YTClipperPro/2.1'}
-                )
-                with opener.open(req, timeout=4) as resp:
-                    data = json.loads(resp.read().decode('utf-8', errors='ignore'))
-                    for ans in data.get('Answer', []):
-                        atype = ans.get('type')
-                        adata = (ans.get('data') or '').strip()
-                        if atype == 28 and adata:
-                            found.append((socket.AF_INET6, adata))
-                        elif atype == 1 and adata:
-                            nat64 = _ipv4_to_nat64(adata)
-                            if nat64:
-                                found.append((socket.AF_INET6, nat64))
-                            found.append((socket.AF_INET, adata))
-                if found:
-                    break
-            except Exception:
-                continue
-
-    if not found:
-        for ip6 in _EMERGENCY_IPV6.get(host_l, []):
-            found.append((socket.AF_INET6, ip6))
-        for ip4 in _EMERGENCY_IPS.get(host_l, []):
-            nat64 = _ipv4_to_nat64(ip4)
-            if nat64:
-                found.append((socket.AF_INET6, nat64))
-            found.append((socket.AF_INET, ip4))
-
-    if found:
-        with _dns_lock:
-            _dns_cache[host_l] = (now, found)
-    return found
-
-
-def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    if not host or isinstance(host, bytes):
-        return _orig_getaddrinfo(host, port, family, type, proto, flags)
-    if re.match(r'^\d+\.\d+\.\d+\.\d+$', host) or ':' in host:
-        return _orig_getaddrinfo(host, port, family, type, proto, flags)
-
+def _safe_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     try:
-        res = _orig_getaddrinfo(host, port, family, type, proto, flags)
-        if res:
-            return res
-    except Exception as orig_err:
-        targets = _resolve_dual_stack(host)
-        if targets:
-            results = []
-            for fam, ip in targets:
-                if family not in (0, socket.AF_UNSPEC) and fam != family:
-                    continue
-                try:
-                    results.extend(_orig_getaddrinfo(ip, port, fam, type, proto, flags))
-                except Exception:
-                    pass
-            if results:
-                return results
-        raise orig_err
+        return _orig_getaddrinfo(host, port, family, type, proto, flags)
+    except socket.gaierror:
+        if host and not isinstance(host, bytes):
+            native_res = _android_native_resolve(host, port, family, type, proto, flags)
+            if native_res:
+                return native_res
+        raise
 
 
-socket.getaddrinfo = _smart_getaddrinfo
+socket.getaddrinfo = _safe_getaddrinfo
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -1060,63 +898,86 @@ class YTClipperProAI(App):
             daemon=True
         ).start()
 
-    def fetch_transcript_text(self, url):
-        ydl_opts = {
-            'skip_download': True,
-            'ignore_no_formats_error': True,
-            'check_formats': False,
-            'writesubtitles': True,
-            'writeautomaticsub': True,
-            'subtitleslangs': ['id', 'en'],
-            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-            'logger': LiveLogger(lambda m: None),
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            title = info.get('title', 'Video YouTube')
-            duration = info.get('duration', 0)
-
-            subs = info.get('subtitles') or {}
-            auto_subs = info.get('automatic_captions') or {}
-            chosen_tracks = None
-            for lang in ['id', 'en']:
-                if lang in subs and subs[lang]:
-                    chosen_tracks = subs[lang]
-                    break
-                if lang in auto_subs and auto_subs[lang]:
-                    chosen_tracks = auto_subs[lang]
-                    break
-
-            if not chosen_tracks:
-                raise RuntimeError('Video ini tidak memiliki subtitle/transkrip otomatis.')
-
-            json3_url = None
-            for tr in chosen_tracks:
-                if tr.get('ext') == 'json3':
-                    json3_url = tr.get('url')
-                    break
-            if not json3_url:
-                json3_url = chosen_tracks[0].get('url')
-
-            raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
-
-            lines = []
+    def _extract_json3_subtitles(self, url):
+        client_profiles = [
+            ['android', 'web'],
+            None,
+            ['tv_embedded', 'mweb'],
+        ]
+        last_err = None
+        for clients in client_profiles:
+            ydl_opts = {
+                'skip_download': True,
+                'ignore_no_formats_error': True,
+                'check_formats': False,
+                'writesubtitles': True,
+                'writeautomaticsub': True,
+                'subtitleslangs': ['id', 'en'],
+                'socket_timeout': 25,
+                'retries': 3,
+                'logger': LiveLogger(lambda m: None),
+            }
+            if clients is not None:
+                ydl_opts['extractor_args'] = {'youtube': {'player_client': clients}}
             try:
-                parsed = json.loads(raw_data)
-                for ev in parsed.get('events', []):
-                    t_ms = ev.get('tStartMs', 0)
-                    segs = ev.get('segs', [])
-                    txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
-                    if txt:
-                        lines.append(f'[{self.sec_to_mmss(t_ms / 1000.0)}] {txt}')
-            except Exception:
-                clean_txt = re.sub(r'<[^>]+>', ' ', raw_data)
-                lines.append(clean_txt[:15000])
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    title = info.get('title', 'Video YouTube')
+                    duration = info.get('duration', 0)
 
-            transcript_joined = '\n'.join(lines)
-            if len(transcript_joined) > 18000:
-                transcript_joined = transcript_joined[:18000]
-            return title, duration, transcript_joined
+                    subs = info.get('subtitles') or {}
+                    auto_subs = info.get('automatic_captions') or {}
+                    chosen_tracks = None
+                    for lang in ['id', 'en']:
+                        if lang in subs and subs[lang]:
+                            chosen_tracks = subs[lang]
+                            break
+                        if lang in auto_subs and auto_subs[lang]:
+                            chosen_tracks = auto_subs[lang]
+                            break
+                    if not chosen_tracks:
+                        for tracks in list(subs.values()) + list(auto_subs.values()):
+                            if tracks:
+                                chosen_tracks = tracks
+                                break
+                    if not chosen_tracks:
+                        raise RuntimeError('Video ini tidak memiliki subtitle/transkrip otomatis.')
+
+                    json3_url = None
+                    for tr in chosen_tracks:
+                        if tr.get('ext') == 'json3':
+                            json3_url = tr.get('url')
+                            break
+                    if not json3_url:
+                        json3_url = chosen_tracks[0].get('url')
+
+                    raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
+                    return title, duration, raw_data
+            except Exception as e:
+                last_err = e
+                if 'tidak memiliki subtitle' in str(e):
+                    raise
+        raise last_err or RuntimeError('Gagal mengambil data transkrip YouTube.')
+
+    def fetch_transcript_text(self, url):
+        title, duration, raw_data = self._extract_json3_subtitles(url)
+        lines = []
+        try:
+            parsed = json.loads(raw_data)
+            for ev in parsed.get('events', []):
+                t_ms = ev.get('tStartMs', 0)
+                segs = ev.get('segs', [])
+                txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
+                if txt:
+                    lines.append(f'[{self.sec_to_mmss(t_ms / 1000.0)}] {txt}')
+        except Exception:
+            clean_txt = re.sub(r'<[^>]+>', ' ', raw_data)
+            lines.append(clean_txt[:15000])
+
+        transcript_joined = '\n'.join(lines)
+        if len(transcript_joined) > 18000:
+            transcript_joined = transcript_joined[:18000]
+        return title, duration, transcript_joined
 
     def ydl_http_json(self, ydl_net, url, payload=None, headers=None):
         req_headers = headers or {}
@@ -1161,7 +1022,7 @@ class YTClipperProAI(App):
         return flash_first + others
 
     def call_ai_provider(self, provider, model_id, api_key, prompt):
-        ydl_net = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True})
+        ydl_net = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'socket_timeout': 30})
         if provider == 'Google Gemini':
             candidates = []
             if model_id != 'Auto-Detect Model Aktif':
@@ -1480,86 +1341,55 @@ class YTClipperProAI(App):
         return proc.returncode == 0 and os.path.exists(final_path)
 
     def fetch_timed_subtitles(self, url, offset_sec=0, end_sec=None):
-        ydl_opts = {
-            'skip_download': True,
-            'ignore_no_formats_error': True,
-            'check_formats': False,
-            'writesubtitles': True,
-            'writeautomaticsub': True,
-            'subtitleslangs': ['id', 'en'],
-            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-            'logger': LiveLogger(lambda m: None),
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            subs = info.get('subtitles') or {}
-            auto_subs = info.get('automatic_captions') or {}
-            chosen_tracks = None
-            for lang in ['id', 'en']:
-                if lang in subs and subs[lang]:
-                    chosen_tracks = subs[lang]
-                    break
-                if lang in auto_subs and auto_subs[lang]:
-                    chosen_tracks = auto_subs[lang]
-                    break
-            if not chosen_tracks:
-                for tracks in list(subs.values()) + list(auto_subs.values()):
-                    if tracks:
-                        chosen_tracks = tracks
-                        break
-            if not chosen_tracks:
-                return []
+        try:
+            _, _, raw_data = self._extract_json3_subtitles(url)
+        except Exception:
+            return []
 
-            json3_url = None
-            for tr in chosen_tracks:
-                if tr.get('ext') == 'json3':
-                    json3_url = tr.get('url')
-                    break
-            if not json3_url:
-                return []
-
-            raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
+        try:
             parsed = json.loads(raw_data)
-            events = parsed.get('events', [])
+        except Exception:
+            return []
 
-            raw_cues = []
-            for idx, ev in enumerate(events):
-                segs = ev.get('segs', [])
-                txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ')
-                txt = re.sub(r'\s+', ' ', txt).strip()
-                if not txt:
+        events = parsed.get('events', [])
+        raw_cues = []
+        for idx, ev in enumerate(events):
+            segs = ev.get('segs', [])
+            txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ')
+            txt = re.sub(r'\s+', ' ', txt).strip()
+            if not txt:
+                continue
+            st = float(ev.get('tStartMs', 0)) / 1000.0
+            dur = float(ev.get('dDurationMs', 2000)) / 1000.0
+            en = st + max(0.4, dur)
+            if idx + 1 < len(events):
+                nxt_st = float(events[idx + 1].get('tStartMs', 0)) / 1000.0
+                if nxt_st > st and en > nxt_st:
+                    en = nxt_st
+            raw_cues.append((st, en, txt))
+
+        final_cues = []
+        for st, en, txt in raw_cues:
+            if end_sec is not None:
+                if en <= offset_sec or st >= end_sec:
                     continue
-                st = float(ev.get('tStartMs', 0)) / 1000.0
-                dur = float(ev.get('dDurationMs', 2000)) / 1000.0
-                en = st + max(0.4, dur)
-                if idx + 1 < len(events):
-                    nxt_st = float(events[idx + 1].get('tStartMs', 0)) / 1000.0
-                    if nxt_st > st and en > nxt_st:
-                        en = nxt_st
-                raw_cues.append((st, en, txt))
+                st = max(0.0, st - offset_sec)
+                en = min(float(end_sec - offset_sec), en - offset_sec)
+            if en - st < 0.25:
+                continue
 
-            final_cues = []
-            for st, en, txt in raw_cues:
-                if end_sec is not None:
-                    if en <= offset_sec or st >= end_sec:
-                        continue
-                    st = max(0.0, st - offset_sec)
-                    en = min(float(end_sec - offset_sec), en - offset_sec)
-                if en - st < 0.25:
-                    continue
+            words = txt.split(' ')
+            if len(words) > 6:
+                chunks = [' '.join(words[i:i + 5]) for i in range(0, len(words), 5)]
+                step = (en - st) / len(chunks)
+                for c_i, ch in enumerate(chunks):
+                    c_st = st + c_i * step
+                    c_en = st + (c_i + 1) * step
+                    final_cues.append((round(c_st, 2), round(c_en, 2), ch))
+            else:
+                final_cues.append((round(st, 2), round(en, 2), txt))
 
-                words = txt.split(' ')
-                if len(words) > 6:
-                    chunks = [' '.join(words[i:i + 5]) for i in range(0, len(words), 5)]
-                    step = (en - st) / len(chunks)
-                    for c_i, ch in enumerate(chunks):
-                        c_st = st + c_i * step
-                        c_en = st + (c_i + 1) * step
-                        final_cues.append((round(c_st, 2), round(c_en, 2), ch))
-                else:
-                    final_cues.append((round(st, 2), round(en, 2), txt))
-
-            return final_cues
+        return final_cues
 
     def fmt_srt_time(self, sec):
         ms = int(round((sec - int(sec)) * 1000))
@@ -1734,7 +1564,7 @@ class YTClipperProAI(App):
 
     def process_video_with_effects(self, downloaded_file, final_path, fmt, ratio, sub_style, cues, wm_cfg, is_cutting, s_sec, e_sec, src_w, src_h, temp_dir, temp_tag):
         out_w, out_h = self.get_target_dimensions(fmt, ratio, src_w, src_h)
-        trim_args = ['-ss', str(s_sec), '-to', str(e_sec)] if is_cutting else []
+        trim_args = ['-ss', str(s_sec), '-t', str(max(1, e_sec - s_sec))] if is_cutting else []
 
         if ratio == '9:16_blur':
             base_chain = (
@@ -1772,7 +1602,7 @@ class YTClipperProAI(App):
                 return f'{out_w}x{out_h} MP4'
 
         if has_cues:
-            png_cues = self.render_subtitle_pngs(cues[:90], sub_style, out_w, out_h, temp_dir, temp_tag)
+            png_cues = self.render_subtitle_pngs(cues[:50], sub_style, out_w, out_h, temp_dir, temp_tag)
             if png_cues:
                 in_args = [*trim_args, '-i', downloaded_file]
                 fc_parts = [f'{base_chain}[v0]']
