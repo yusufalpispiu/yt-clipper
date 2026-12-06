@@ -233,7 +233,7 @@ class YTClipperProAI(App):
         self.panel_manual = ModernCard()
         header_manual = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
         header_manual.add_widget(self.make_lbl('[b]POTONG DURASI (OPSIONAL)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
-        self.ai_prefill_lbl = Label(text='', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), halign='right')
+        self.ai_prefill_lbl = Label(text='', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(95), halign='right')
         self.ai_prefill_lbl.bind(size=self.ai_prefill_lbl.setter('text_size'))
         header_manual.add_widget(self.ai_prefill_lbl)
         self.panel_manual.add_widget(header_manual)
@@ -258,7 +258,7 @@ class YTClipperProAI(App):
         self.panel_ai = ModernCard(bg_color=(0.12, 0.11, 0.16, 1))
         ai_top = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
         ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & DAGING[/b]', 11.5, (0.82, 0.72, 1.0, 1), 20, True))
-        zero_dl_lbl = Label(text='Tanpa Unduh Video', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), halign='right')
+        zero_dl_lbl = Label(text='Tanpa Unduh Video', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(115), halign='right')
         zero_dl_lbl.bind(size=zero_dl_lbl.setter('text_size'))
         ai_top.add_widget(zero_dl_lbl)
         self.panel_ai.add_widget(ai_top)
@@ -415,6 +415,8 @@ class YTClipperProAI(App):
             font_size='10.5sp',
             bold=True,
             color=(0.55, 0.58, 0.65, 1),
+            size_hint_x=None,
+            width=dp(60),
             halign='right',
             valign='middle'
         )
@@ -459,12 +461,14 @@ class YTClipperProAI(App):
         # --- CARD: WATERMARK CUSTOM (TULISAN / LOGO) ---
         card_wm = ModernCard()
         wm_header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
-        wm_header.add_widget(self.make_lbl('[b]WATERMARK CUSTOM (TULISAN / LOGO)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        wm_header.add_widget(self.make_lbl('[b]WATERMARK (TEKS / LOGO)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
         self.wm_badge_lbl = Label(
             text='OFF',
             font_size='10.5sp',
             bold=True,
             color=(0.55, 0.58, 0.65, 1),
+            size_hint_x=None,
+            width=dp(85),
             halign='right',
             valign='middle'
         )
@@ -486,7 +490,7 @@ class YTClipperProAI(App):
             wm_mode_grid.add_widget(m_btn)
         card_wm.add_widget(wm_mode_grid)
 
-        self.wm_detail_box = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None)
+        self.wm_detail_box = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None, height=0)
         self.wm_detail_box.bind(minimum_height=self.wm_detail_box.setter('height'))
 
         self.wm_text_input = StyledInput(text=saved_wm_text, hint_text='Ketik watermark (misal: @NamaChannel)')
@@ -557,10 +561,10 @@ class YTClipperProAI(App):
         card_status.add_widget(self.progress_bar)
         self.status_label = Label(
             text='Siap. Hasil tersimpan di folder Download/YTClipper.',
-            font_size='12sp',
+            font_size='11.5sp',
             color=(0.75, 0.78, 0.85, 1),
             size_hint_y=None,
-            height=dp(44),
+            height=dp(58),
             halign='center',
             valign='middle'
         )
@@ -703,14 +707,18 @@ class YTClipperProAI(App):
         if self.selected_wm_mode == 'none':
             self.wm_badge_lbl.text = 'OFF'
             self.wm_badge_lbl.color = (0.55, 0.58, 0.65, 1)
+            self.wm_detail_box.height = 0
+            self.wm_detail_box.opacity = 0
         elif self.selected_wm_mode == 'text':
             self.wm_badge_lbl.text = 'TEKS AKTIF'
             self.wm_badge_lbl.color = (0.25, 0.92, 0.55, 1)
+            self.wm_detail_box.opacity = 1
             self.wm_detail_box.add_widget(self.wm_text_input)
             self.wm_detail_box.add_widget(self.wm_pos_grid)
         elif self.selected_wm_mode == 'logo':
             self.wm_badge_lbl.text = 'LOGO AKTIF'
             self.wm_badge_lbl.color = (0.40, 0.85, 1.0, 1)
+            self.wm_detail_box.opacity = 1
             self.wm_detail_box.add_widget(self.wm_logo_row)
             self.wm_detail_box.add_widget(self.wm_pos_grid)
 
@@ -858,6 +866,7 @@ class YTClipperProAI(App):
             'skip_download': True,
             'ignore_no_formats_error': True,
             'check_formats': False,
+            'source_address': '0.0.0.0',
             'writesubtitles': True,
             'writeautomaticsub': True,
             'subtitleslangs': ['id', 'en'],
@@ -1049,7 +1058,11 @@ class YTClipperProAI(App):
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
         except Exception as e:
-            err_msg = str(e)[:105]
+            raw_err = str(e)
+            if 'Failed to resolve' in raw_err or 'HTTPSConnection' in raw_err:
+                err_msg = 'Koneksi internet/DNS terputus. Cek kuota/sinyal HP lalu coba lagi.'
+            else:
+                err_msg = raw_err[:135]
             Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_msg}'))
 
     def fail_ai_ui(self, msg):
@@ -1258,6 +1271,7 @@ class YTClipperProAI(App):
             'skip_download': True,
             'ignore_no_formats_error': True,
             'check_formats': False,
+            'source_address': '0.0.0.0',
             'writesubtitles': True,
             'writeautomaticsub': True,
             'subtitleslangs': ['id', 'en'],
@@ -1641,6 +1655,7 @@ class YTClipperProAI(App):
                 'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).50s.%(ext)s'),
                 'noplaylist': True,
                 'overwrites': True,
+                'source_address': '0.0.0.0',
                 'socket_timeout': 25,
                 'retries': 2,
                 'format': fmt_str,
@@ -1679,7 +1694,11 @@ class YTClipperProAI(App):
                             pass
 
         if last_error is not None:
-            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))[:105]
+            raw_err = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))
+            if 'Failed to resolve' in raw_err or 'HTTPSConnection' in raw_err:
+                err_clean = 'Koneksi internet/DNS terputus. Cek kuota/sinyal HP lalu coba lagi.'
+            else:
+                err_clean = raw_err[:135]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
             return
 
