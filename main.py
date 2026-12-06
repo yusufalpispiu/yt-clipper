@@ -1,12 +1,10 @@
 import json
 import os
 import re
-import ssl
+import subprocess
 import sys
 import threading
-import traceback
 import urllib.error
-import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
@@ -24,12 +22,7 @@ from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 import yt_dlp
-
-try:
-    import certifi
-    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
-except Exception:
-    SSL_CTX = ssl._create_unverified_context()
+from yt_dlp.networking import Request as YdlRequest
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, 'w')
@@ -591,8 +584,7 @@ class YTClipperProAI(App):
             if not json3_url:
                 json3_url = chosen_tracks[0].get('url')
 
-            req = urllib.request.Request(json3_url, headers={'User-Agent': 'Mozilla/5.0'})
-            raw_data = urllib.request.urlopen(req, timeout=15, context=SSL_CTX).read().decode('utf-8', errors='ignore')
+            raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
 
             lines = []
             try:
@@ -608,25 +600,27 @@ class YTClipperProAI(App):
                 lines.append(clean_txt[:15000])
 
             transcript_joined = '\n'.join(lines)
-            if len(transcript_joined) > 25000:
-                transcript_joined = transcript_joined[:25000]
+            if len(transcript_joined) > 18000:
+                transcript_joined = transcript_joined[:18000]
             return title, duration, transcript_joined
 
     def call_ai_provider(self, provider, model_id, api_key, prompt):
+        ydl_net = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True})
         if provider == 'Google Gemini':
             endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}'
             payload = {
                 'contents': [{'parts': [{'text': prompt}]}],
                 'generationConfig': {'temperature': 0.4}
             }
-            req = urllib.request.Request(
+            req = YdlRequest(
                 endpoint,
                 data=json.dumps(payload).encode('utf-8'),
-                headers={'Content-Type': 'application/json'},
-                method='POST'
+                headers={'Content-Type': 'application/json'}
             )
-            with urllib.request.urlopen(req, timeout=35, context=SSL_CTX) as resp:
-                res_json = json.loads(resp.read().decode('utf-8'))
+            res_raw = ydl_net.urlopen(req).read().decode('utf-8', errors='ignore')
+            res_json = json.loads(res_raw)
+            if 'error' in res_json:
+                raise RuntimeError(res_json['error'].get('message', 'Gemini API Error'))
             return res_json['candidates'][0]['content']['parts'][0]['text'].strip()
 
         endpoint_map = {
@@ -639,7 +633,7 @@ class YTClipperProAI(App):
         payload = {
             'model': model_id,
             'messages': [
-                {'role': 'system', 'content': 'Kamu adalah editor video profesional. Selalu jawab hanya dalam JSON array valid tanpa markdown.'},
+                {'role': 'system', 'content': 'Kamu editor video profesional. Balas HANYA JSON array valid tanpa markdown.'},
                 {'role': 'user', 'content': prompt}
             ],
             'temperature': 0.4
@@ -649,14 +643,15 @@ class YTClipperProAI(App):
             'Authorization': f'Bearer {api_key}',
             'User-Agent': 'YTClipperPro/2.0'
         }
-        req = urllib.request.Request(
+        req = YdlRequest(
             endpoint,
             data=json.dumps(payload).encode('utf-8'),
-            headers=headers,
-            method='POST'
+            headers=headers
         )
-        with urllib.request.urlopen(req, timeout=35, context=SSL_CTX) as resp:
-            res_json = json.loads(resp.read().decode('utf-8'))
+        res_raw = ydl_net.urlopen(req).read().decode('utf-8', errors='ignore')
+        res_json = json.loads(res_raw)
+        if 'error' in res_json:
+            raise RuntimeError(res_json['error'].get('message', 'Provider API Error'))
         return res_json['choices'][0]['message']['content'].strip()
 
     def run_ai_pipeline(self, url, api_key, provider, model_id):
@@ -684,11 +679,8 @@ class YTClipperProAI(App):
                 raise RuntimeError('AI tidak mengembalikan daftar klip yang valid.')
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {model_id}'))
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8', errors='ignore')[:90]
-            Clock.schedule_once(lambda dt: self.fail_ai_ui(f'API Error ({e.code}): {err_body}'))
         except Exception as e:
-            err_msg = str(e)[:100]
+            err_msg = str(e)[:105]
             Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_msg}'))
 
     def fail_ai_ui(self, msg):
@@ -865,8 +857,22 @@ class YTClipperProAI(App):
     def run_ytdlp(self, url, start, end, fmt, prefix):
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
+        is_cutting = bool(start and end)
+
+        if is_cutting:
+            try:
+                s_sec = self.time_to_sec(start)
+                e_sec = self.time_to_sec(end)
+                if e_sec <= s_sec:
+                    Clock.schedule_once(lambda dt: self.finish_ui('Waktu Selesai harus lebih besar dari Mulai!', True))
+                    return
+            except Exception:
+                Clock.schedule_once(lambda dt: self.finish_ui('Format waktu salah! Gunakan MM:SS (01:25).', True))
+                return
+
+        temp_tag = f'_raw_{os.getpid()}_' if is_cutting else prefix
         ydl_opts = {
-            'outtmpl': os.path.join(base_dir, f'{prefix}%(title).60s.%(ext)s'),
+            'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).55s.%(ext)s'),
             'noplaylist': True,
             'socket_timeout': 25,
             'retries': 3,
@@ -878,34 +884,59 @@ class YTClipperProAI(App):
 
         if fmt == 'm4a':
             ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
-            ydl_opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}]
         elif fmt == '1080p':
-            ydl_opts['format'] = 'bestvideo[height<=1080][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio[ext=m4a]/best[height<=1080]/best'
+            ydl_opts['format'] = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[ext=mp4]/best'
             ydl_opts['merge_output_format'] = 'mp4'
         elif fmt == '480p':
-            ydl_opts['format'] = 'bestvideo[height<=480][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio[ext=m4a]/best[height<=480]/best'
+            ydl_opts['format'] = 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[ext=mp4]/best'
             ydl_opts['merge_output_format'] = 'mp4'
         else:
-            ydl_opts['format'] = 'bestvideo[height<=720][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio[ext=m4a]/best[height<=720]/best'
+            ydl_opts['format'] = 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best'
             ydl_opts['merge_output_format'] = 'mp4'
-
-        if start and end:
-            try:
-                s_sec = self.time_to_sec(start)
-                e_sec = self.time_to_sec(end)
-                if e_sec <= s_sec:
-                    Clock.schedule_once(lambda dt: self.finish_ui('Waktu Selesai harus lebih besar dari Mulai!', True))
-                    return
-                self.log_to_ui(f'Memotong segmen {start} - {end} via FFmpeg...')
-                ydl_opts['download_ranges'] = lambda info_dict, ydl: [{'start_time': s_sec, 'end_time': e_sec}]
-                ydl_opts['force_keyframes_at_cuts'] = True
-            except Exception:
-                Clock.schedule_once(lambda dt: self.finish_ui('Format waktu salah! Gunakan MM:SS (01:25).', True))
-                return
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
+                info = ydl.extract_info(url, download=True)
+                downloaded_file = ydl.prepare_filename(info)
+                if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
+                    downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
+
+            if is_cutting:
+                self.log_to_ui(f'Memotong klip lokal {start} - {end}...')
+                if not os.path.exists(downloaded_file):
+                    candidates = [os.path.join(base_dir, f) for f in os.listdir(base_dir) if f.startswith(temp_tag)]
+                    if candidates:
+                        downloaded_file = candidates[0]
+
+                clean_base = os.path.basename(downloaded_file).replace(temp_tag, prefix)
+                out_ext = '.m4a' if fmt == 'm4a' else '.mp4'
+                final_path = os.path.join(base_dir, os.path.splitext(clean_base)[0] + f'_{start.replace(":", "")}-{end.replace(":", "")}{out_ext}')
+
+                cmd = [
+                    'ffmpeg', '-y',
+                    '-ss', str(s_sec),
+                    '-to', str(e_sec),
+                    '-i', downloaded_file,
+                    '-c', 'copy',
+                    final_path
+                ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode != 0 or not os.path.exists(final_path):
+                    cmd_reencode = [
+                        'ffmpeg', '-y',
+                        '-ss', str(s_sec),
+                        '-to', str(e_sec),
+                        '-i', downloaded_file,
+                        final_path
+                    ]
+                    subprocess.run(cmd_reencode, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+
+                if os.path.exists(downloaded_file):
+                    try:
+                        os.remove(downloaded_file)
+                    except Exception:
+                        pass
+
             Clock.schedule_once(lambda dt: self.finish_ui('Selesai! Cek file di Download/YTClipper.', False, 100))
         except Exception as e:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
