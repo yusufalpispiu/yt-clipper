@@ -2,10 +2,13 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
@@ -32,6 +35,77 @@ if sys.stdout is None:
     sys.stdout = open(os.devnull, 'w')
 if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w')
+
+_orig_getaddrinfo = socket.getaddrinfo
+_dns_cache = {}
+_dns_lock = threading.Lock()
+
+
+def _resolve_via_doh(hostname):
+    now = time.time()
+    with _dns_lock:
+        cached = _dns_cache.get(hostname)
+        if cached and (now - cached[0]) < 600:
+            return cached[1]
+
+    ctx = ssl._create_unverified_context()
+    doh_urls = [
+        f'https://1.1.1.1/dns-query?name={hostname}&type=A',
+        f'https://8.8.8.8/resolve?name={hostname}&type=A',
+    ]
+    for url in doh_urls:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={'Accept': 'application/dns-json', 'User-Agent': 'YTClipperPro/2.1'}
+            )
+            with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                data = json.loads(resp.read().decode('utf-8', errors='ignore'))
+                ips = []
+                for ans in data.get('Answer', []):
+                    if ans.get('type') == 1 and ans.get('data'):
+                        ips.append(ans['data'].strip())
+                if ips:
+                    with _dns_lock:
+                        _dns_cache[hostname] = (now, ips)
+                    return ips
+        except Exception:
+            continue
+    return []
+
+
+def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if not host or isinstance(host, bytes):
+        return _orig_getaddrinfo(host, port, family, type, proto, flags)
+    if re.match(r'^\d+\.\d+\.\d+\.\d+$', host) or ':' in host:
+        return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+    try:
+        res = _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+        if res:
+            return res
+    except Exception:
+        pass
+
+    try:
+        res = _orig_getaddrinfo(host, port, family, type, proto, flags)
+        if res:
+            return res
+    except Exception as orig_err:
+        ips = _resolve_via_doh(host)
+        if ips:
+            results = []
+            for ip in ips:
+                try:
+                    results.extend(_orig_getaddrinfo(ip, port, socket.AF_INET, type, proto, flags))
+                except Exception:
+                    pass
+            if results:
+                return results
+        raise orig_err
+
+
+socket.getaddrinfo = _smart_getaddrinfo
 
 Window.clearcolor = (0.06, 0.06, 0.08, 1)
 
@@ -1538,7 +1612,7 @@ class YTClipperProAI(App):
 
         if ratio == '9:16_blur':
             base_chain = (
-                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=12:2[bg];'
+                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=10:1[bg];'
                 f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg];'
                 f'[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1'
             )
@@ -1546,7 +1620,7 @@ class YTClipperProAI(App):
             base_chain = f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1'
         elif ratio == '16:9':
             base_chain = (
-                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=12:2[bg];'
+                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=10:1[bg];'
                 f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg];'
                 f'[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1'
             )
