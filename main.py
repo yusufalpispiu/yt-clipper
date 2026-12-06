@@ -4,13 +4,14 @@ import re
 import ssl
 import sys
 import threading
+import traceback
 import urllib.error
 import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
-from kivy.graphics import Color, Line, RoundedRectangle
+from kivy.graphics import Color, RoundedRectangle
 from kivy.metrics import dp
 from kivy.storage.jsonstore import JsonStore
 from kivy.uix.boxlayout import BoxLayout
@@ -63,7 +64,7 @@ class LiveLogger:
 
 
 class ModernCard(BoxLayout):
-    def __init__(self, bg_color=(0.11, 0.11, 0.14, 1), border_color=(0.22, 0.22, 0.28, 0.75), **kwargs):
+    def __init__(self, bg_color=(0.11, 0.11, 0.14, 1), **kwargs):
         super().__init__(**kwargs)
         self.orientation = 'vertical'
         self.padding = [dp(15), dp(14), dp(15), dp(14)]
@@ -73,14 +74,11 @@ class ModernCard(BoxLayout):
         with self.canvas.before:
             Color(*bg_color)
             self.rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(14)])
-            Color(*border_color)
-            self.border = Line(rounded_rectangle=(self.x, self.y, self.width, self.height, dp(14)), width=1.1)
         self.bind(pos=self.update_gfx, size=self.update_gfx)
 
     def update_gfx(self, *args):
         self.rect.pos = self.pos
         self.rect.size = self.size
-        self.border.rounded_rectangle = (self.x, self.y, self.width, self.height, dp(14))
 
 
 class RoundedButton(Button):
@@ -242,7 +240,7 @@ class YTClipperProAI(App):
         self.panel_manual.add_widget(self.make_lbl('Biarkan kosong jika ingin mengunduh video penuh.', 11, (0.52, 0.54, 0.60, 1), 18))
 
         # PANEL AI OTOMATIS
-        self.panel_ai = ModernCard(border_color=(0.55, 0.24, 1.0, 0.55))
+        self.panel_ai = ModernCard(bg_color=(0.12, 0.11, 0.16, 1))
         ai_top = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
         ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & DAGING[/b]', 11.5, (0.82, 0.72, 1.0, 1), 20, True))
         zero_dl_lbl = Label(text='Tanpa Unduh Video', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), halign='right')
@@ -610,8 +608,8 @@ class YTClipperProAI(App):
                 lines.append(clean_txt[:15000])
 
             transcript_joined = '\n'.join(lines)
-            if len(transcript_joined) > 28000:
-                transcript_joined = transcript_joined[:28000]
+            if len(transcript_joined) > 25000:
+                transcript_joined = transcript_joined[:25000]
             return title, duration, transcript_joined
 
     def call_ai_provider(self, provider, model_id, api_key, prompt):
@@ -682,6 +680,8 @@ class YTClipperProAI(App):
             if match:
                 raw_text = match.group(0)
             clips = json.loads(raw_text)
+            if not isinstance(clips, list) or len(clips) == 0:
+                raise RuntimeError('AI tidak mengembalikan daftar klip yang valid.')
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {model_id}'))
         except urllib.error.HTTPError as e:
@@ -700,91 +700,106 @@ class YTClipperProAI(App):
         self.update_status(msg, True)
 
     def finish_ai_ui(self, clips, model_id):
-        self.is_busy = False
-        self.btn_analyze_ai.disabled = False
-        self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
-        self.btn_analyze_ai.text = 'ANALISIS ULANG MOMEN VIRAL & DAGING (AI)'
-        self.progress_bar.value = 100
-        self.update_status(f'Selesai ({model_id})! Pilih klip di bawah untuk diunduh.', False, is_success=True)
+        try:
+            self.is_busy = False
+            self.btn_analyze_ai.disabled = False
+            self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
+            self.btn_analyze_ai.text = 'ANALISIS ULANG MOMEN VIRAL & DAGING (AI)'
+            self.progress_bar.value = 100
+            self.update_status(f'Selesai ({model_id})! Pilih klip di bawah untuk diunduh.', False, is_success=True)
 
-        self.ai_results_box.clear_widgets()
-        for idx, clip in enumerate(clips, start=1):
-            c_type = str(clip.get('type', 'VIRAL')).upper()
-            is_viral = 'VIRAL' in c_type
-            c_title = str(clip.get('title', f'Klip #{idx}'))
-            c_start = str(clip.get('start', '00:00'))
-            c_end = str(clip.get('end', '00:45'))
-            c_reason = str(clip.get('reason', ''))
+            self.ai_results_box.clear_widgets()
+            for idx, clip in enumerate(clips[:6], start=1):
+                if not isinstance(clip, dict):
+                    continue
+                c_type = str(clip.get('type', 'VIRAL')).upper()
+                is_viral = 'VIRAL' in c_type
+                c_title = str(clip.get('title', f'Klip #{idx}'))[:75]
+                c_start = str(clip.get('start', '00:00'))
+                c_end = str(clip.get('end', '00:45'))
+                c_reason = str(clip.get('reason', ''))[:110]
 
-            card = ModernCard(
-                bg_color=(0.08, 0.08, 0.12, 1),
-                border_color=(0.90, 0.22, 0.28, 0.5) if is_viral else (0.10, 0.75, 0.50, 0.5)
-            )
+                card = BoxLayout(
+                    orientation='vertical',
+                    padding=[dp(12), dp(10), dp(12), dp(10)],
+                    spacing=dp(6),
+                    size_hint_y=None,
+                    height=dp(146)
+                )
+                with card.canvas.before:
+                    Color(*(0.15, 0.09, 0.12, 1) if is_viral else (0.08, 0.14, 0.12, 1))
+                    bg_r = RoundedRectangle(pos=card.pos, size=card.size, radius=[dp(12)])
+                card.bind(pos=lambda inst, val, r=bg_r: setattr(r, 'pos', val))
+                card.bind(size=lambda inst, val, r=bg_r: setattr(r, 'size', val))
 
-            top_meta = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
-            badge_lbl = Label(
-                text=f'[b]{"VIRAL HOOK" if is_viral else "ISI DAGING"}[/b]',
-                markup=True,
-                font_size='10.5sp',
-                color=(1.0, 0.42, 0.42, 1) if is_viral else (0.22, 0.88, 0.62, 1),
-                halign='left'
-            )
-            badge_lbl.bind(size=badge_lbl.setter('text_size'))
+                top_meta = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+                badge_lbl = Label(
+                    text=f'[b]{"VIRAL HOOK" if is_viral else "ISI DAGING"}[/b]',
+                    markup=True,
+                    font_size='10.5sp',
+                    color=(1.0, 0.42, 0.42, 1) if is_viral else (0.22, 0.88, 0.62, 1),
+                    halign='left',
+                    valign='middle'
+                )
+                badge_lbl.bind(size=badge_lbl.setter('text_size'))
 
-            time_lbl = Label(
-                text=f'[b]{c_start} - {c_end}[/b]',
-                markup=True,
-                font_size='11sp',
-                color=(0.85, 0.87, 0.92, 1),
-                halign='right'
-            )
-            time_lbl.bind(size=time_lbl.setter('text_size'))
-            top_meta.add_widget(badge_lbl)
-            top_meta.add_widget(time_lbl)
-            card.add_widget(top_meta)
+                time_lbl = Label(
+                    text=f'[b]{c_start} - {c_end}[/b]',
+                    markup=True,
+                    font_size='11sp',
+                    color=(0.88, 0.90, 0.95, 1),
+                    halign='right',
+                    valign='middle'
+                )
+                time_lbl.bind(size=time_lbl.setter('text_size'))
+                top_meta.add_widget(badge_lbl)
+                top_meta.add_widget(time_lbl)
+                card.add_widget(top_meta)
 
-            title_lbl = Label(
-                text=f'[b]{c_title}[/b]',
-                markup=True,
-                font_size='12.5sp',
-                color=(0.96, 0.96, 0.99, 1),
-                size_hint_y=None,
-                height=dp(34),
-                halign='left',
-                valign='top'
-            )
-            title_lbl.bind(size=title_lbl.setter('text_size'))
-            card.add_widget(title_lbl)
+                title_lbl = Label(
+                    text=f'[b]{c_title}[/b]',
+                    markup=True,
+                    font_size='12sp',
+                    color=(0.96, 0.96, 0.99, 1),
+                    size_hint_y=None,
+                    height=dp(32),
+                    halign='left',
+                    valign='top'
+                )
+                title_lbl.bind(size=title_lbl.setter('text_size'))
+                card.add_widget(title_lbl)
 
-            reason_lbl = Label(
-                text=c_reason,
-                font_size='11sp',
-                color=(0.60, 0.63, 0.70, 1),
-                size_hint_y=None,
-                height=dp(32),
-                halign='left',
-                valign='top'
-            )
-            reason_lbl.bind(size=reason_lbl.setter('text_size'))
-            card.add_widget(reason_lbl)
+                reason_lbl = Label(
+                    text=c_reason,
+                    font_size='10.5sp',
+                    color=(0.65, 0.68, 0.75, 1),
+                    size_hint_y=None,
+                    height=dp(30),
+                    halign='left',
+                    valign='top'
+                )
+                reason_lbl.bind(size=reason_lbl.setter('text_size'))
+                card.add_widget(reason_lbl)
 
-            action_grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(36))
-            btn_edit = RoundedButton(text='EDIT DI MANUAL', font_size='11sp', bold=True, btn_color=(0.18, 0.18, 0.24, 1), radius=8)
-            btn_edit.bind(on_press=lambda inst, s=c_start, e=c_end: self.send_to_manual(s, e))
+                action_grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(34))
+                btn_edit = RoundedButton(text='EDIT DI MANUAL', font_size='10.5sp', bold=True, btn_color=(0.20, 0.20, 0.27, 1), radius=8)
+                btn_edit.bind(on_press=lambda inst, s=c_start, e=c_end: self.send_to_manual(s, e))
 
-            btn_dl_clip = RoundedButton(
-                text=f'UNDUH KLIP #{idx}',
-                font_size='11sp',
-                bold=True,
-                btn_color=(0.90, 0.15, 0.22, 1) if is_viral else (0.04, 0.60, 0.42, 1),
-                radius=8
-            )
-            btn_dl_clip.bind(on_press=lambda inst, s=c_start, e=c_end, n=idx: self.trigger_download(s, e, f'AI_Klip_{n}_'))
+                btn_dl_clip = RoundedButton(
+                    text=f'UNDUH KLIP #{idx}',
+                    font_size='10.5sp',
+                    bold=True,
+                    btn_color=(0.90, 0.15, 0.22, 1) if is_viral else (0.04, 0.60, 0.42, 1),
+                    radius=8
+                )
+                btn_dl_clip.bind(on_press=lambda inst, s=c_start, e=c_end, n=idx: self.trigger_download(s, e, f'AI_Klip_{n}_'))
 
-            action_grid.add_widget(btn_edit)
-            action_grid.add_widget(btn_dl_clip)
-            card.add_widget(action_grid)
-            self.ai_results_box.add_widget(card)
+                action_grid.add_widget(btn_edit)
+                action_grid.add_widget(btn_dl_clip)
+                card.add_widget(action_grid)
+                self.ai_results_box.add_widget(card)
+        except Exception as e:
+            self.update_status(f'Error Render AI: {str(e)[:80]}', True)
 
     def send_to_manual(self, start, end):
         self.start_input.text = start
@@ -851,7 +866,7 @@ class YTClipperProAI(App):
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
         ydl_opts = {
-            'outtmpl': os.path.join(base_dir, f'{prefix}%(title)s.%(ext)s'),
+            'outtmpl': os.path.join(base_dir, f'{prefix}%(title).60s.%(ext)s'),
             'noplaylist': True,
             'socket_timeout': 25,
             'retries': 3,
@@ -862,16 +877,16 @@ class YTClipperProAI(App):
         }
 
         if fmt == 'm4a':
-            ydl_opts['format'] = 'bestaudio/best'
+            ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
             ydl_opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}]
         elif fmt == '1080p':
-            ydl_opts['format'] = 'bestvideo*[height<=1080]+bestaudio/best[height<=1080]/bestvideo*+bestaudio/best'
+            ydl_opts['format'] = 'bestvideo[height<=1080][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio[ext=m4a]/best[height<=1080]/best'
             ydl_opts['merge_output_format'] = 'mp4'
         elif fmt == '480p':
-            ydl_opts['format'] = 'bestvideo*[height<=480]+bestaudio/best[height<=480]/bestvideo*+bestaudio/best'
+            ydl_opts['format'] = 'bestvideo[height<=480][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio[ext=m4a]/best[height<=480]/best'
             ydl_opts['merge_output_format'] = 'mp4'
         else:
-            ydl_opts['format'] = 'bestvideo*[height<=720]+bestaudio/best[height<=720]/bestvideo*+bestaudio/best'
+            ydl_opts['format'] = 'bestvideo[height<=720][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio[ext=m4a]/best[height<=720]/best'
             ydl_opts['merge_output_format'] = 'mp4'
 
         if start and end:
