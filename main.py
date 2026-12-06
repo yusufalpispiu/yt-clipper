@@ -3,18 +3,15 @@ import os
 import re
 import sys
 import threading
-
-if sys.stdout is None:
-    sys.stdout = open(os.devnull, 'w')
-if sys.stderr is None:
-    sys.stderr = open(os.devnull, 'w')
-
+import urllib.error
+import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
 from kivy.graphics import Color, Line, RoundedRectangle
 from kivy.metrics import dp
+from kivy.storage.jsonstore import JsonStore
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.gridlayout import GridLayout
@@ -25,6 +22,11 @@ from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 import yt_dlp
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w')
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, 'w')
 
 Window.clearcolor = (0.06, 0.06, 0.08, 1)
 
@@ -37,12 +39,12 @@ class LiveLogger:
         if '[download]' in msg or '[Merger]' in msg or 'ffmpeg' in msg.lower():
             clean = re.sub(r'\x1b\[[0-9;]*m', '', msg).strip()
             if clean:
-                self.cb(clean[:60])
+                self.cb(clean[:65])
 
     def info(self, msg):
         clean = re.sub(r'\x1b\[[0-9;]*m', '', msg).strip()
         if clean:
-            self.cb(clean[:60])
+            self.cb(clean[:65])
 
     def warning(self, msg):
         pass
@@ -50,14 +52,14 @@ class LiveLogger:
     def error(self, msg):
         clean = re.sub(r'\x1b\[[0-9;]*m', '', msg).strip()
         if clean:
-            self.cb(f'Error: {clean[:60]}')
+            self.cb(f'Error: {clean[:65]}')
 
 
 class ModernCard(BoxLayout):
-    def __init__(self, bg_color=(0.11, 0.11, 0.14, 1), border_color=(0.22, 0.22, 0.28, 0.7), **kwargs):
+    def __init__(self, bg_color=(0.11, 0.11, 0.14, 1), border_color=(0.22, 0.22, 0.28, 0.75), **kwargs):
         super().__init__(**kwargs)
         self.orientation = 'vertical'
-        self.padding = [dp(14), dp(12), dp(14), dp(12)]
+        self.padding = [dp(15), dp(14), dp(15), dp(14)]
         self.spacing = dp(10)
         self.size_hint_y = None
         self.bind(minimum_height=self.setter('height'))
@@ -75,7 +77,7 @@ class ModernCard(BoxLayout):
 
 
 class RoundedButton(Button):
-    def __init__(self, btn_color=(0.88, 0.16, 0.22, 1), radius=12, **kwargs):
+    def __init__(self, btn_color=(0.88, 0.16, 0.22, 1), radius=11, **kwargs):
         super().__init__(**kwargs)
         self.background_normal = ''
         self.background_down = ''
@@ -107,79 +109,207 @@ class StyledInput(TextInput):
         self.multiline = False
         self.size_hint_y = None
         self.height = dp(48)
-        self.padding = [dp(12), dp(13), dp(12), dp(10)]
+        self.padding = [dp(13), dp(14), dp(13), dp(10)]
 
 
-class YTClipperPro(App):
+class YTClipperProAI(App):
     def build(self):
-        self.selected_format = '1080p'
         self.current_mode = 'manual'
+        self.selected_format = '720p'
+        self.is_busy = False
         self.format_buttons = {}
-        self.config_path = self.get_safe_config_path()
-        self.saved_cfg = self.load_config()
 
-        if platform == 'android':
-            try:
-                from android.permissions import Permission, request_permissions
-                request_permissions([
-                    Permission.INTERNET,
-                    Permission.WRITE_EXTERNAL_STORAGE,
-                    Permission.READ_EXTERNAL_STORAGE,
-                ])
-            except Exception:
-                pass
+        data_dir = self.user_data_dir if hasattr(self, 'user_data_dir') else '.'
+        os.makedirs(data_dir, exist_ok=True)
+        self.store = JsonStore(os.path.join(data_dir, 'ytclipper_settings.json'))
+
+        self.request_android_permissions()
 
         root = ScrollView(do_scroll_x=False)
-        main_box = BoxLayout(
+        self.main_box = BoxLayout(
             orientation='vertical',
-            padding=[dp(14), dp(18), dp(14), dp(28)],
-            spacing=dp(12),
-            size_hint_y=None,
+            padding=[dp(15), dp(18), dp(15), dp(28)],
+            spacing=dp(13),
+            size_hint_y=None
         )
-        main_box.bind(minimum_height=main_box.setter('height'))
+        self.main_box.bind(minimum_height=self.main_box.setter('height'))
 
         # --- HEADER ---
-        header = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(54), spacing=dp(2))
+        header = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(56), spacing=dp(2))
+        top_row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(32))
         title_lbl = Label(
-            text='[b][color=#ff3344]YT[/color] CLIPPER PRO [color=#a855f7]+ AI[/color][/b]',
+            text='[b][color=#ff3344]YT[/color] CLIPPER PRO [color=#9b5cff]+ AI[/color][/b]',
             markup=True,
-            font_size='22sp',
+            font_size='21sp',
             halign='left',
-            valign='middle',
+            valign='middle'
         )
         title_lbl.bind(size=title_lbl.setter('text_size'))
+
+        self.model_badge = Label(
+            text='GEMINI 2.5 FLASH',
+            font_size='10sp',
+            bold=True,
+            color=(0.72, 0.54, 1.0, 1),
+            size_hint_x=None,
+            width=dp(120),
+            halign='right',
+            valign='middle'
+        )
+        self.model_badge.bind(size=self.model_badge.setter('text_size'))
+        top_row.add_widget(title_lbl)
+        top_row.add_widget(self.model_badge)
+
         sub_lbl = Label(
-            text='Unduh Full HD, Potong Manual, & Auto-Clip Viral AI',
+            text='Unduh & Potong Video YouTube Presisi Tinggi',
             font_size='12sp',
             color=(0.60, 0.62, 0.68, 1),
+            size_hint_y=None,
+            height=dp(20),
             halign='left',
-            valign='middle',
+            valign='middle'
         )
         sub_lbl.bind(size=sub_lbl.setter('text_size'))
-        header.add_widget(title_lbl)
+        header.add_widget(top_row)
         header.add_widget(sub_lbl)
-        main_box.add_widget(header)
+        self.main_box.add_widget(header)
 
-        # --- KARTU 1: TAUTAN VIDEO ---
+        # --- CARD 1: TAUTAN VIDEO ---
         card_url = ModernCard()
-        card_url.add_widget(self.make_lbl('[b]TAUTAN VIDEO YOUTUBE[/b]', 11, (0.75, 0.77, 0.82, 1), 18, True))
+        card_url.add_widget(self.make_lbl('[b]TAUTAN VIDEO[/b]', 11.5, (0.75, 0.77, 0.82, 1), 18, True))
         self.url_input = StyledInput(hint_text='https://youtu.be/...')
         card_url.add_widget(self.url_input)
 
-        btn_row = BoxLayout(orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(40))
-        btn_paste = RoundedButton(text='TEMPEL LINK', font_size='12sp', bold=True, btn_color=(0.20, 0.22, 0.28, 1), radius=10)
+        btn_row = BoxLayout(orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(42))
+        btn_paste = RoundedButton(text='TEMPEL LINK', font_size='12.5sp', bold=True, btn_color=(0.20, 0.22, 0.28, 1), radius=10)
         btn_paste.bind(on_press=self.paste_url)
-        btn_clear = RoundedButton(text='HAPUS', font_size='12sp', bold=True, btn_color=(0.18, 0.18, 0.22, 1), radius=10, size_hint_x=0.42)
+        btn_clear = RoundedButton(text='HAPUS', font_size='12.5sp', bold=True, btn_color=(0.18, 0.18, 0.22, 1), radius=10, size_hint_x=0.45)
         btn_clear.bind(on_press=self.clear_inputs)
         btn_row.add_widget(btn_paste)
         btn_row.add_widget(btn_clear)
         card_url.add_widget(btn_row)
-        main_box.add_widget(card_url)
+        self.main_box.add_widget(card_url)
 
-        # --- KARTU 2: FORMAT & RESOLUSI ---
+        # --- MODE SWITCHER (2 TABS) ---
+        card_tabs = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
+        card_tabs.padding = [dp(6), dp(6), dp(6), dp(6)]
+        tab_grid = GridLayout(cols=2, spacing=dp(6), size_hint_y=None, height=dp(42))
+        self.tab_manual_btn = RoundedButton(text='MANUAL / FULL', font_size='12sp', bold=True, btn_color=(0.90, 0.15, 0.22, 1), radius=10)
+        self.tab_manual_btn.bind(on_press=lambda inst: self.switch_mode('manual'))
+
+        self.tab_ai_btn = RoundedButton(text='AI OTOMATIS', font_size='12sp', bold=True, btn_color=(0.14, 0.14, 0.19, 1), radius=10)
+        self.tab_ai_btn.bind(on_press=lambda inst: self.switch_mode('ai'))
+
+        tab_grid.add_widget(self.tab_manual_btn)
+        tab_grid.add_widget(self.tab_ai_btn)
+        card_tabs.add_widget(tab_grid)
+        self.main_box.add_widget(card_tabs)
+
+        # --- CONTAINER DINAMIS (MANUAL VS AI) ---
+        self.mode_container = BoxLayout(orientation='vertical', size_hint_y=None)
+        self.mode_container.bind(minimum_height=self.mode_container.setter('height'))
+
+        # PANEL MANUAL
+        self.panel_manual = ModernCard()
+        header_manual = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+        header_manual.add_widget(self.make_lbl('[b]POTONG DURASI (OPSIONAL)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        self.ai_prefill_lbl = Label(text='', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), halign='right')
+        self.ai_prefill_lbl.bind(size=self.ai_prefill_lbl.setter('text_size'))
+        header_manual.add_widget(self.ai_prefill_lbl)
+        self.panel_manual.add_widget(header_manual)
+
+        time_grid = GridLayout(cols=2, spacing=dp(12), size_hint_y=None, height=dp(72))
+        start_col = BoxLayout(orientation='vertical', spacing=dp(4))
+        start_col.add_widget(self.make_lbl('Mulai (MM:SS)', 11.5, (0.60, 0.62, 0.68, 1), 18))
+        self.start_input = StyledInput(hint_text='00:00')
+        start_col.add_widget(self.start_input)
+
+        end_col = BoxLayout(orientation='vertical', spacing=dp(4))
+        end_col.add_widget(self.make_lbl('Selesai (MM:SS)', 11.5, (0.60, 0.62, 0.68, 1), 18))
+        self.end_input = StyledInput(hint_text='01:30')
+        end_col.add_widget(self.end_input)
+
+        time_grid.add_widget(start_col)
+        time_grid.add_widget(end_col)
+        self.panel_manual.add_widget(time_grid)
+        self.panel_manual.add_widget(self.make_lbl('Biarkan kosong jika ingin mengunduh video penuh.', 11, (0.52, 0.54, 0.60, 1), 18))
+
+        # PANEL AI OTOMATIS
+        self.panel_ai = ModernCard(border_color=(0.55, 0.24, 1.0, 0.55))
+        ai_top = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+        ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & DAGING[/b]', 11.5, (0.82, 0.72, 1.0, 1), 20, True))
+        zero_dl_lbl = Label(text='Tanpa Unduh Video', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), halign='right')
+        zero_dl_lbl.bind(size=zero_dl_lbl.setter('text_size'))
+        ai_top.add_widget(zero_dl_lbl)
+        self.panel_ai.add_widget(ai_top)
+
+        self.panel_ai.add_widget(self.make_lbl('Pilih Otak Model Gemini:', 11, (0.62, 0.64, 0.70, 1), 16))
+        self.model_spinner = Spinner(
+            text='gemini-2.5-flash',
+            values=('gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash', 'Custom Model ID...'),
+            size_hint_y=None,
+            height=dp(44),
+            background_normal='',
+            background_color=(0.16, 0.16, 0.22, 1),
+            color=(0.95, 0.95, 0.98, 1),
+            font_size='13sp',
+            bold=True
+        )
+        self.model_spinner.bind(text=self.on_model_selected)
+        self.panel_ai.add_widget(self.model_spinner)
+
+        self.custom_model_box = BoxLayout(orientation='vertical', size_hint_y=None, height=0, opacity=0)
+        self.custom_model_input = StyledInput(hint_text='Ketik Model ID (misal: gemini-2.5-flash)')
+        self.custom_model_input.bind(text=lambda inst, val: self.update_badge())
+        self.custom_model_box.add_widget(self.custom_model_input)
+        self.panel_ai.add_widget(self.custom_model_box)
+
+        saved_key = self.store.get('auth')['api_key'] if self.store.exists('auth') else ''
+        key_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(46))
+        self.api_key_input = StyledInput(text=saved_key, password=True, hint_text='Tempel Gemini API Key...')
+        self.api_key_input.height = dp(46)
+        btn_save_key = RoundedButton(text='SIMPAN KEY', font_size='11.5sp', bold=True, btn_color=(0.18, 0.18, 0.24, 1), radius=10, size_hint_x=None, width=dp(96))
+        btn_save_key.bind(on_press=self.save_api_key)
+        key_row.add_widget(self.api_key_input)
+        key_row.add_widget(btn_save_key)
+        self.panel_ai.add_widget(key_row)
+
+        self.btn_analyze_ai = RoundedButton(
+            text='ANALISIS MOMEN VIRAL & DAGING (AI)',
+            font_size='12.5sp',
+            bold=True,
+            btn_color=(0.54, 0.22, 0.96, 1),
+            radius=12,
+            size_hint_y=None,
+            height=dp(48)
+        )
+        self.btn_analyze_ai.bind(on_press=self.start_ai_analysis)
+        self.panel_ai.add_widget(self.btn_analyze_ai)
+
+        info_hint = Label(
+            text='Mode Hemat Kuota: AI hanya membaca teks transkrip (~25 KB). Video belum diunduh sampai Anda klik Unduh Klip.',
+            font_size='10.5sp',
+            color=(0.60, 0.63, 0.70, 1),
+            size_hint_y=None,
+            height=dp(34),
+            halign='left',
+            valign='middle'
+        )
+        info_hint.bind(size=info_hint.setter('text_size'))
+        self.panel_ai.add_widget(info_hint)
+
+        self.ai_results_box = BoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None)
+        self.ai_results_box.bind(minimum_height=self.ai_results_box.setter('height'))
+        self.show_empty_ai_placeholder()
+        self.panel_ai.add_widget(self.ai_results_box)
+
+        self.mode_container.add_widget(self.panel_manual)
+        self.main_box.add_widget(self.mode_container)
+
+        # --- CARD: FORMAT & RESOLUSI ---
         card_fmt = ModernCard()
-        card_fmt.add_widget(self.make_lbl('[b]FORMAT & RESOLUSI UNDUHAN[/b]', 11, (0.75, 0.77, 0.82, 1), 18, True))
-        fmt_grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(88))
+        card_fmt.add_widget(self.make_lbl('[b]FORMAT & RESOLUSI[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        fmt_grid = GridLayout(cols=2, spacing=dp(10), size_hint_y=None, height=dp(96))
         options = [
             ('1080p', 'MP4 • 1080p FHD'),
             ('720p', 'MP4 • 720p HD'),
@@ -189,166 +319,31 @@ class YTClipperPro(App):
         for key, txt in options:
             btn = RoundedButton(
                 text=txt,
-                font_size='12sp',
+                font_size='12.5sp',
                 bold=True,
                 btn_color=(0.88, 0.16, 0.22, 1) if key == self.selected_format else (0.17, 0.18, 0.23, 1),
-                radius=10,
+                radius=11
             )
             btn.bind(on_press=lambda inst, k=key: self.select_format(k))
             self.format_buttons[key] = btn
             fmt_grid.add_widget(btn)
         card_fmt.add_widget(fmt_grid)
-        main_box.add_widget(card_fmt)
+        self.main_box.add_widget(card_fmt)
 
-        # --- NAVIGASI SWITCH MODE (MANUAL/FULL VS AI OTOMATIS) ---
-        mode_bar = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(44))
-        self.btn_tab_manual = RoundedButton(
-            text='MANUAL / FULL',
-            font_size='12sp',
-            bold=True,
-            btn_color=(0.88, 0.16, 0.22, 1),
-            radius=11,
-        )
-        self.btn_tab_manual.bind(on_press=lambda inst: self.switch_mode('manual'))
-
-        self.btn_tab_ai = RoundedButton(
-            text='AI OTOMATIS (VIRAL)',
-            font_size='12sp',
-            bold=True,
-            btn_color=(0.17, 0.18, 0.23, 1),
-            radius=11,
-        )
-        self.btn_tab_ai.bind(on_press=lambda inst: self.switch_mode('ai'))
-
-        mode_bar.add_widget(self.btn_tab_manual)
-        mode_bar.add_widget(self.btn_tab_ai)
-        main_box.add_widget(mode_bar)
-
-        # --- CONTAINER KONTEN DINAMIS ---
-        self.mode_container = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(12))
-        self.mode_container.bind(minimum_height=self.mode_container.setter('height'))
-        main_box.add_widget(self.mode_container)
-
-        # ==================== VIEW 1: MANUAL & FULL VIDEO ====================
-        self.view_manual = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(12))
-        self.view_manual.bind(minimum_height=self.view_manual.setter('height'))
-
-        card_time = ModernCard()
-        card_time.add_widget(self.make_lbl('[b]POTONG DURASI MANUAL (OPSIONAL)[/b]', 11, (0.75, 0.77, 0.82, 1), 18, True))
-        time_grid = GridLayout(cols=2, spacing=dp(10), size_hint_y=None, height=dp(72))
-
-        start_col = BoxLayout(orientation='vertical', spacing=dp(4))
-        start_col.add_widget(self.make_lbl('Mulai (MM:SS)', 11, (0.60, 0.62, 0.68, 1), 16))
-        self.start_input = StyledInput(hint_text='00:00')
-        start_col.add_widget(self.start_input)
-
-        end_col = BoxLayout(orientation='vertical', spacing=dp(4))
-        end_col.add_widget(self.make_lbl('Selesai (MM:SS)', 11, (0.60, 0.62, 0.68, 1), 16))
-        self.end_input = StyledInput(hint_text='01:30')
-        end_col.add_widget(self.end_input)
-
-        time_grid.add_widget(start_col)
-        time_grid.add_widget(end_col)
-        card_time.add_widget(time_grid)
-        card_time.add_widget(self.make_lbl('Kosongkan kedua waktu jika ingin mengunduh Full Video.', 11, (0.52, 0.54, 0.60, 1), 16))
-        self.view_manual.add_widget(card_time)
-
+        # --- TOMBOL UTAMA ---
         self.dl_btn = RoundedButton(
             text='MULAI UNDUH SEKARANG',
-            font_size='14sp',
+            font_size='14.5sp',
             bold=True,
             btn_color=(0.90, 0.15, 0.22, 1),
-            radius=13,
+            radius=14,
             size_hint_y=None,
-            height=dp(52),
+            height=dp(52)
         )
-        self.dl_btn.bind(on_press=self.start_manual_download)
-        self.view_manual.add_widget(self.dl_btn)
+        self.dl_btn.bind(on_press=self.start_main_download)
+        self.main_box.add_widget(self.dl_btn)
 
-        # ==================== VIEW 2: AI OTOMATIS (VIRAL & DAGING) ====================
-        self.view_ai = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(12))
-        self.view_ai.bind(minimum_height=self.view_ai.setter('height'))
-
-        card_ai_cfg = ModernCard(bg_color=(0.12, 0.10, 0.17, 1), border_color=(0.48, 0.26, 0.72, 0.7))
-        card_ai_cfg.add_widget(self.make_lbl('[b][color=#c084fc]OTAK AI • PENCARI VIRAL & DAGING[/color][/b]', 11, (0.85, 0.75, 0.98, 1), 18, True))
-
-        card_ai_cfg.add_widget(self.make_lbl('Pilih Otak Model Gemini:', 11, (0.68, 0.66, 0.75, 1), 16))
-        self.model_spinner = Spinner(
-            text=self.saved_cfg.get('model_choice', 'gemini-3.8-flash'),
-            values=(
-                'gemini-3.8-flash',
-                'gemini-3.0-pro',
-                'gemini-2.5-flash',
-                'gemini-2.5-pro',
-                'Custom Model ID...',
-            ),
-            size_hint_y=None,
-            height=dp(44),
-            background_normal='',
-            background_color=(0.18, 0.16, 0.25, 1),
-            color=(0.95, 0.95, 0.98, 1),
-            font_size='13sp',
-        )
-        self.model_spinner.bind(text=self.on_model_spinner_change)
-        card_ai_cfg.add_widget(self.model_spinner)
-
-        self.custom_model_input = StyledInput(
-            text=self.saved_cfg.get('custom_model_id', ''),
-            hint_text='Ketik ID model (contoh: gemini-2.5-flash)',
-        )
-        if self.model_spinner.text != 'Custom Model ID...':
-            self.custom_model_input.height = 0
-            self.custom_model_input.opacity = 0
-            self.custom_model_input.disabled = True
-        card_ai_cfg.add_widget(self.custom_model_input)
-
-        api_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(48))
-        self.api_input = StyledInput(
-            text=self.saved_cfg.get('api_key', ''),
-            hint_text='Tempel Gemini API Key...',
-            password=True,
-            size_hint_x=0.68,
-        )
-        btn_save_api = RoundedButton(
-            text='SIMPAN',
-            font_size='12sp',
-            bold=True,
-            btn_color=(0.24, 0.22, 0.34, 1),
-            radius=10,
-            size_hint_x=0.32,
-        )
-        btn_save_api.bind(on_press=self.save_ai_settings)
-        api_row.add_widget(self.api_input)
-        api_row.add_widget(btn_save_api)
-        card_ai_cfg.add_widget(api_row)
-
-        card_ai_cfg.add_widget(self.make_lbl(
-            'Hemat Kuota: Analisis hanya membaca teks transkrip (~25 KB), belum mengunduh video.',
-            11,
-            (0.45, 0.85, 0.65, 1),
-            28,
-        ))
-
-        self.btn_analyze = RoundedButton(
-            text='ANALISIS MOMEN VIRAL & DAGING',
-            font_size='13sp',
-            bold=True,
-            btn_color=(0.56, 0.22, 0.86, 1),
-            radius=12,
-            size_hint_y=None,
-            height=dp(48),
-        )
-        self.btn_analyze.bind(on_press=self.start_ai_analysis)
-        card_ai_cfg.add_widget(self.btn_analyze)
-        self.view_ai.add_widget(card_ai_cfg)
-
-        self.ai_results_box = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(10))
-        self.ai_results_box.bind(minimum_height=self.ai_results_box.setter('height'))
-        self.view_ai.add_widget(self.ai_results_box)
-
-        self.mode_container.add_widget(self.view_manual)
-
-        # --- KARTU STATUS & PROGRESS BAR BAWAH ---
+        # --- CARD STATUS & PROGRESS ---
         card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
         self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(10))
         card_status.add_widget(self.progress_bar)
@@ -359,82 +354,31 @@ class YTClipperPro(App):
             size_hint_y=None,
             height=dp(44),
             halign='center',
-            valign='middle',
+            valign='middle'
         )
         self.status_label.bind(size=self.status_label.setter('text_size'))
         card_status.add_widget(self.status_label)
-        main_box.add_widget(card_status)
+        self.main_box.add_widget(card_status)
 
-        root.add_widget(main_box)
+        root.add_widget(self.main_box)
         return root
 
-    # ==================== HELPER UI & CONFIG ====================
-    def get_safe_config_path(self):
+    def request_android_permissions(self):
         if platform == 'android':
-            base = '/storage/emulated/0/Download/YTClipper'
             try:
-                os.makedirs(base, exist_ok=True)
-                return os.path.join(base, '.ai_config.json')
+                from android.permissions import Permission, request_permissions
+                request_permissions([
+                    Permission.INTERNET,
+                    Permission.WRITE_EXTERNAL_STORAGE,
+                    Permission.READ_EXTERNAL_STORAGE
+                ])
             except Exception:
-                return os.path.join(os.path.expanduser('~'), 'ai_config.json')
-        return os.path.join(os.path.expanduser('~'), '.ytclipper_ai_config.json')
+                pass
 
     def make_lbl(self, text, size, color, height, markup=False):
-        lbl = Label(
-            text=text,
-            markup=markup,
-            font_size=f'{size}sp',
-            color=color,
-            size_hint_y=None,
-            height=dp(height),
-            halign='left',
-            valign='middle',
-        )
+        lbl = Label(text=text, markup=markup, font_size=f'{size}sp', color=color, size_hint_y=None, height=dp(height), halign='left')
         lbl.bind(size=lbl.setter('text_size'))
         return lbl
-
-    def load_config(self):
-        try:
-            if os.path.exists(self.config_path):
-                with open(self.config_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {}
-
-    def save_ai_settings(self, instance=None):
-        data = {
-            'api_key': self.api_input.text.strip(),
-            'model_choice': self.model_spinner.text,
-            'custom_model_id': self.custom_model_input.text.strip(),
-        }
-        try:
-            os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f)
-            if instance is not None:
-                self.update_status('Pengaturan API Key & Otak Model tersimpan.', False)
-        except Exception:
-            if instance is not None:
-                self.update_status('Gagal menyimpan pengaturan AI.', True)
-
-    def get_active_model_id(self):
-        choice = self.model_spinner.text
-        if choice == 'Custom Model ID...':
-            custom = self.custom_model_input.text.strip()
-            return custom if custom else 'gemini-3.8-flash'
-        return choice
-
-    def on_model_spinner_change(self, spinner, text):
-        if text == 'Custom Model ID...':
-            self.custom_model_input.height = dp(48)
-            self.custom_model_input.opacity = 1
-            self.custom_model_input.disabled = False
-        else:
-            self.custom_model_input.height = 0
-            self.custom_model_input.opacity = 0
-            self.custom_model_input.disabled = True
-        self.save_ai_settings()
 
     def switch_mode(self, mode):
         if self.current_mode == mode:
@@ -442,13 +386,55 @@ class YTClipperPro(App):
         self.current_mode = mode
         self.mode_container.clear_widgets()
         if mode == 'manual':
-            self.btn_tab_manual.set_color((0.88, 0.16, 0.22, 1))
-            self.btn_tab_ai.set_color((0.17, 0.18, 0.23, 1))
-            self.mode_container.add_widget(self.view_manual)
+            self.tab_manual_btn.set_color((0.90, 0.15, 0.22, 1))
+            self.tab_ai_btn.set_color((0.14, 0.14, 0.19, 1))
+            self.mode_container.add_widget(self.panel_manual)
         else:
-            self.btn_tab_manual.set_color((0.17, 0.18, 0.23, 1))
-            self.btn_tab_ai.set_color((0.56, 0.22, 0.86, 1))
-            self.mode_container.add_widget(self.view_ai)
+            self.tab_ai_btn.set_color((0.54, 0.22, 0.96, 1))
+            self.tab_manual_btn.set_color((0.14, 0.14, 0.19, 1))
+            self.mode_container.add_widget(self.panel_ai)
+
+    def on_model_selected(self, spinner, text):
+        if text == 'Custom Model ID...':
+            self.custom_model_box.height = dp(50)
+            self.custom_model_box.opacity = 1
+        else:
+            self.custom_model_box.height = 0
+            self.custom_model_box.opacity = 0
+        self.update_badge()
+
+    def get_active_model(self):
+        if self.model_spinner.text == 'Custom Model ID...':
+            val = self.custom_model_input.text.strip()
+            return val if val else 'gemini-2.5-flash'
+        return self.model_spinner.text
+
+    def update_badge(self):
+        self.model_badge.text = self.get_active_model().upper()
+
+    def save_api_key(self, instance):
+        key = self.api_key_input.text.strip()
+        if not key:
+            self.update_status('Masukkan Gemini API Key terlebih dahulu!', True)
+            return
+        self.store.put('auth', api_key=key)
+        self.update_status('Gemini API Key tersimpan di HP.', False, is_success=True)
+
+    def show_empty_ai_placeholder(self):
+        self.ai_results_box.clear_widgets()
+        box = ModernCard(bg_color=(0.08, 0.08, 0.11, 1))
+        lbl = Label(
+            text='Tempel link video di atas, isi API Key, lalu tekan Analisis untuk menemukan titik hook viral & materi daging tanpa mengunduh video penuh.',
+            font_size='11sp',
+            color=(0.55, 0.58, 0.65, 1),
+            size_hint_y=None,
+            height=dp(48),
+            halign='center',
+            valign='middle'
+        )
+        lbl.bind(size=lbl.setter('text_size'))
+        box.add_widget(lbl)
+        self.ai_results_box.add_widget(box)
 
     def paste_url(self, instance):
         try:
@@ -460,10 +446,12 @@ class YTClipperPro(App):
             self.update_status('Gagal membaca clipboard.', True)
 
     def clear_inputs(self, instance):
+        if self.is_busy:
+            return
         self.url_input.text = ''
         self.start_input.text = ''
         self.end_input.text = ''
-        self.ai_results_box.clear_widgets()
+        self.ai_prefill_lbl.text = ''
         self.progress_bar.value = 0
         self.update_status('Kolom dibersihkan. Siap digunakan.', False)
 
@@ -471,6 +459,14 @@ class YTClipperPro(App):
         self.selected_format = key
         for k, btn in self.format_buttons.items():
             btn.set_color((0.88, 0.16, 0.22, 1) if k == key else (0.17, 0.18, 0.23, 1))
+
+    def sec_to_mmss(self, seconds):
+        sec = max(0, int(float(seconds)))
+        m, s = divmod(sec, 60)
+        h, m = divmod(m, 60)
+        if h > 0:
+            return f'{h:02d}:{m:02d}:{s:02d}'
+        return f'{m:02d}:{s:02d}'
 
     def time_to_sec(self, t_str):
         parts = [int(p) for p in t_str.strip().split(':')]
@@ -480,13 +476,240 @@ class YTClipperPro(App):
             return parts[0] * 3600 + parts[1] * 60 + parts[2]
         return int(parts[0])
 
-    # ==================== LOG & PROGRESS ====================
+    def start_ai_analysis(self, instance):
+        if self.is_busy:
+            return
+        url = self.url_input.text.strip()
+        api_key = self.api_key_input.text.strip()
+        model_id = self.get_active_model()
+
+        if not url:
+            self.update_status('Masukkan tautan video YouTube dahulu!', True)
+            return
+        if not api_key:
+            self.update_status('Masukkan Gemini API Key lalu klik Simpan Key!', True)
+            return
+
+        self.is_busy = True
+        self.btn_analyze_ai.disabled = True
+        self.btn_analyze_ai.set_color((0.35, 0.28, 0.48, 1))
+        self.btn_analyze_ai.text = f'MEMINDAI TRANSKRIP ({model_id})...'
+        self.progress_bar.value = 20
+        self.update_status('Mengambil transkrip ringan (~25 KB, video tidak diunduh)...', False, is_live=True)
+
+        threading.Thread(
+            target=self.run_ai_pipeline,
+            args=(url, api_key, model_id),
+            daemon=True
+        ).start()
+
+    def fetch_transcript_text(self, url):
+        ydl_opts = {
+            'skip_download': True,
+            'writesubtitles': True,
+            'writeautomaticsub': True,
+            'subtitleslangs': ['id', 'en'],
+            'extractor_args': {'youtube': {'player_client': ['ios', 'web']}},
+            'logger': LiveLogger(lambda m: None),
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            title = info.get('title', 'Video YouTube')
+            duration = info.get('duration', 0)
+
+            subs = info.get('subtitles') or {}
+            auto_subs = info.get('automatic_captions') or {}
+            chosen_tracks = None
+            for lang in ['id', 'en']:
+                if lang in subs and subs[lang]:
+                    chosen_tracks = subs[lang]
+                    break
+                if lang in auto_subs and auto_subs[lang]:
+                    chosen_tracks = auto_subs[lang]
+                    break
+
+            if not chosen_tracks:
+                raise RuntimeError('Video ini tidak memiliki subtitle/transkrip otomatis.')
+
+            json3_url = None
+            for tr in chosen_tracks:
+                if tr.get('ext') == 'json3':
+                    json3_url = tr.get('url')
+                    break
+            if not json3_url:
+                json3_url = chosen_tracks[0].get('url')
+
+            req = urllib.request.Request(json3_url, headers={'User-Agent': 'Mozilla/5.0'})
+            raw_data = urllib.request.urlopen(req, timeout=15).read().decode('utf-8', errors='ignore')
+
+            lines = []
+            try:
+                parsed = json.loads(raw_data)
+                for ev in parsed.get('events', []):
+                    t_ms = ev.get('tStartMs', 0)
+                    segs = ev.get('segs', [])
+                    txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
+                    if txt:
+                        lines.append(f'[{self.sec_to_mmss(t_ms / 1000.0)}] {txt}')
+            except Exception:
+                clean_txt = re.sub(r'<[^>]+>', ' ', raw_data)
+                lines.append(clean_txt[:15000])
+
+            transcript_joined = '\n'.join(lines)
+            if len(transcript_joined) > 28000:
+                transcript_joined = transcript_joined[:28000]
+            return title, duration, transcript_joined
+
+    def run_ai_pipeline(self, url, api_key, model_id):
+        try:
+            title, duration, transcript = self.fetch_transcript_text(url)
+            Clock.schedule_once(lambda dt: self.set_progress(60, f'[{model_id}] Menganalisis hook viral & isi daging...'))
+
+            prompt = (
+                f'Kamu adalah editor video profesional untuk YouTube Shorts, Reels, dan TikTok. '
+                f'Berikut transkrip video berjudul "{title}" (durasi {self.sec_to_mmss(duration)}):\n\n'
+                f'{transcript}\n\n'
+                f'Temukan 4 potongan segmen terbaik (durasi masing-masing 30-75 detik) yang terdiri dari kategori '
+                f'"VIRAL" (hook emosional/kontroversial/memancing rasa penasaran) dan "DAGING" (ilmu padat/langkah praktis). '
+                f'Balas HANYA dalam format JSON array valid tanpa markdown dengan struktur persis:\n'
+                f'[{{"type": "VIRAL", "title": "Judul Singkat Menarik", "start": "MM:SS", "end": "MM:SS", "reason": "Alasan singkat 1 kalimat"}}]'
+            )
+
+            endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}'
+            payload = {
+                'contents': [{'parts': [{'text': prompt}]}],
+                'generationConfig': {'temperature': 0.4}
+            }
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+                method='POST'
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                res_json = json.loads(resp.read().decode('utf-8'))
+
+            raw_text = res_json['candidates'][0]['content']['parts'][0]['text'].strip()
+            raw_text = re.sub(r'^```json\s*|\s*```$', '', raw_text, flags=re.MULTILINE).strip()
+            clips = json.loads(raw_text)
+
+            Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, model_id))
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode('utf-8', errors='ignore')[:90]
+            Clock.schedule_once(lambda dt: self.fail_ai_ui(f'API Error ({e.code}): {err_body}'))
+        except Exception as e:
+            err_msg = str(e)[:100]
+            Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_msg}'))
+
+    def fail_ai_ui(self, msg):
+        self.is_busy = False
+        self.btn_analyze_ai.disabled = False
+        self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
+        self.btn_analyze_ai.text = 'ANALISIS MOMEN VIRAL & DAGING (AI)'
+        self.progress_bar.value = 0
+        self.update_status(msg, True)
+
+    def finish_ai_ui(self, clips, model_id):
+        self.is_busy = False
+        self.btn_analyze_ai.disabled = False
+        self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
+        self.btn_analyze_ai.text = 'ANALISIS ULANG MOMEN VIRAL & DAGING (AI)'
+        self.progress_bar.value = 100
+        self.update_status(f'Selesai ({model_id})! Pilih klip di bawah untuk diunduh.', False, is_success=True)
+
+        self.ai_results_box.clear_widgets()
+        for idx, clip in enumerate(clips, start=1):
+            c_type = str(clip.get('type', 'VIRAL')).upper()
+            is_viral = 'VIRAL' in c_type
+            c_title = str(clip.get('title', f'Klip #{idx}'))
+            c_start = str(clip.get('start', '00:00'))
+            c_end = str(clip.get('end', '00:45'))
+            c_reason = str(clip.get('reason', ''))
+
+            card = ModernCard(
+                bg_color=(0.08, 0.08, 0.12, 1),
+                border_color=(0.90, 0.22, 0.28, 0.5) if is_viral else (0.10, 0.75, 0.50, 0.5)
+            )
+
+            top_meta = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+            badge_lbl = Label(
+                text=f'[b]{"VIRAL HOOK" if is_viral else "ISI DAGING"}[/b]',
+                markup=True,
+                font_size='10.5sp',
+                color=(1.0, 0.42, 0.42, 1) if is_viral else (0.22, 0.88, 0.62, 1),
+                halign='left'
+            )
+            badge_lbl.bind(size=badge_lbl.setter('text_size'))
+
+            time_lbl = Label(
+                text=f'[b]{c_start} - {c_end}[/b]',
+                markup=True,
+                font_size='11sp',
+                color=(0.85, 0.87, 0.92, 1),
+                halign='right'
+            )
+            time_lbl.bind(size=time_lbl.setter('text_size'))
+            top_meta.add_widget(badge_lbl)
+            top_meta.add_widget(time_lbl)
+            card.add_widget(top_meta)
+
+            title_lbl = Label(
+                text=f'[b]{c_title}[/b]',
+                markup=True,
+                font_size='12.5sp',
+                color=(0.96, 0.96, 0.99, 1),
+                size_hint_y=None,
+                height=dp(34),
+                halign='left',
+                valign='top'
+            )
+            title_lbl.bind(size=title_lbl.setter('text_size'))
+            card.add_widget(title_lbl)
+
+            reason_lbl = Label(
+                text=c_reason,
+                font_size='11sp',
+                color=(0.60, 0.63, 0.70, 1),
+                size_hint_y=None,
+                height=dp(32),
+                halign='left',
+                valign='top'
+            )
+            reason_lbl.bind(size=reason_lbl.setter('text_size'))
+            card.add_widget(reason_lbl)
+
+            action_grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(36))
+            btn_edit = RoundedButton(text='EDIT DI MANUAL', font_size='11sp', bold=True, btn_color=(0.18, 0.18, 0.24, 1), radius=8)
+            btn_edit.bind(on_press=lambda inst, s=c_start, e=c_end: self.send_to_manual(s, e))
+
+            btn_dl_clip = RoundedButton(
+                text=f'UNDUH KLIP #{idx}',
+                font_size='11sp',
+                bold=True,
+                btn_color=(0.90, 0.15, 0.22, 1) if is_viral else (0.04, 0.60, 0.42, 1),
+                radius=8
+            )
+            btn_dl_clip.bind(on_press=lambda inst, s=c_start, e=c_end, n=idx: self.trigger_download(s, e, f'AI_Klip_{n}_'))
+
+            action_grid.add_widget(btn_edit)
+            action_grid.add_widget(btn_dl_clip)
+            card.add_widget(action_grid)
+            self.ai_results_box.add_widget(card)
+
+    def send_to_manual(self, start, end):
+        self.start_input.text = start
+        self.end_input.text = end
+        self.ai_prefill_lbl.text = 'Terisi dari AI'
+        self.switch_mode('manual')
+        self.update_status(f'Waktu {start} - {end} dimasukkan ke Mode Manual.', False, is_live=True)
+
     def log_to_ui(self, msg):
         Clock.schedule_once(lambda dt: self.set_live_text(msg))
 
     def set_live_text(self, text):
-        self.status_label.text = text
-        self.status_label.color = (0.40, 0.75, 1.0, 1)
+        if self.is_busy:
+            self.status_label.text = text
+            self.status_label.color = (0.40, 0.75, 1.0, 1)
 
     def progress_hook(self, d):
         if d['status'] == 'downloading':
@@ -498,38 +721,22 @@ class YTClipperPro(App):
                 pct_val = 25
             Clock.schedule_once(lambda dt: self.set_progress(pct_val, f'Mengunduh: {pct_str} ({speed_str})'))
         elif d['status'] == 'finished':
-            Clock.schedule_once(lambda dt: self.set_progress(92, 'Menggabungkan HD Video + Audio (FFmpeg)...'))
+            Clock.schedule_once(lambda dt: self.set_progress(92, 'Menggabungkan & memotong media (FFmpeg)...'))
 
     def set_progress(self, val, text):
         self.progress_bar.value = val
         self.status_label.text = text
         self.status_label.color = (0.40, 0.75, 1.0, 1)
 
-    def set_busy_state(self, is_busy, btn_label='MULAI UNDUH SEKARANG'):
-        self.dl_btn.disabled = is_busy
-        self.btn_analyze.disabled = is_busy
-        if is_busy:
-            self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
-            self.dl_btn.text = btn_label
-        else:
-            self.dl_btn.set_color((0.90, 0.15, 0.22, 1))
-            self.dl_btn.text = 'MULAI UNDUH SEKARANG'
-
-    def update_status(self, msg, is_error):
-        self.status_label.text = msg
-        self.status_label.color = (1.0, 0.35, 0.38, 1) if is_error else (0.75, 0.78, 0.85, 1)
-
-    def finish_ui(self, msg, is_error, prog_val=0):
-        self.set_busy_state(False)
-        self.progress_bar.value = prog_val
-        self.status_label.text = msg
-        self.status_label.color = (1.0, 0.35, 0.38, 1) if is_error else (0.25, 0.92, 0.48, 1)
-
-    # ==================== EKSEKUSI DOWNLOAD & CUT (HD/FHD TAJAM) ====================
-    def start_manual_download(self, instance):
-        url = self.url_input.text.strip()
+    def start_main_download(self, instance):
         start = self.start_input.text.strip()
         end = self.end_input.text.strip()
+        self.trigger_download(start, end, '')
+
+    def trigger_download(self, start, end, prefix):
+        if self.is_busy:
+            return
+        url = self.url_input.text.strip()
         if not url:
             self.update_status('Masukkan tautan video YouTube dahulu!', True)
             return
@@ -537,44 +744,28 @@ class YTClipperPro(App):
             self.update_status('Isi kedua waktu (Mulai & Selesai) atau kosongkan.', True)
             return
 
-        suffix = f'CLIP_{start.replace(":", "-")}_{end.replace(":", "-")}_{self.selected_format}' if (start and end) else f'FULL_{self.selected_format}'
-        self.set_busy_state(True, 'SEDANG MEMPROSES...')
+        self.is_busy = True
+        self.dl_btn.disabled = True
+        self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
+        self.dl_btn.text = 'SEDANG MEMPROSES...'
         self.progress_bar.value = 10
-        self.update_status(f'Mengambil stream {self.selected_format.upper()} terbaik...', False)
+        self.update_status('Mengambil stream resolusi tinggi dari YouTube...', False, is_live=True)
+
         threading.Thread(
             target=self.run_ytdlp,
-            args=(url, start, end, self.selected_format, suffix),
-            daemon=True,
+            args=(url, start, end, self.selected_format, prefix),
+            daemon=True
         ).start()
 
-    def start_ai_clip_download(self, url, start, end, clip_idx, clip_title):
-        if not url:
-            self.update_status('Tautan video kosong!', True)
-            return
-        safe_title = re.sub(r'[^a-zA-Z0-9_-]+', '_', clip_title)[:25].strip('_')
-        suffix = f'AI_Clip{clip_idx}_{safe_title}_{self.selected_format}'
-        self.set_busy_state(True, f'MENGUNDUH KLIP #{clip_idx}...')
-        self.progress_bar.value = 12
-        self.update_status(f'Memotong & mengunduh Klip #{clip_idx} ({self.selected_format.upper()})...', False)
-        threading.Thread(
-            target=self.run_ytdlp,
-            args=(url, start, end, self.selected_format, suffix),
-            daemon=True,
-        ).start()
-
-    def run_ytdlp(self, url, start, end, fmt, file_suffix='FULL'):
-        base_dir = (
-            '/storage/emulated/0/Download/YTClipper'
-            if platform == 'android'
-            else os.path.expanduser('~/Downloads/YTClipper')
-        )
+    def run_ytdlp(self, url, start, end, fmt, prefix):
+        base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
         ydl_opts = {
-            'outtmpl': os.path.join(base_dir, f'%(title)s_{file_suffix}.%(ext)s'),
+            'outtmpl': os.path.join(base_dir, f'{prefix}%(title)s.%(ext)s'),
             'noplaylist': True,
             'socket_timeout': 25,
-            'retries': 4,
-            'extractor_args': {'youtube': {'player_client': ['ios', 'android']}},
+            'retries': 3,
+            'extractor_args': {'youtube': {'player_client': ['ios', 'web']}},
             'logger': LiveLogger(self.log_to_ui),
             'noprogress': False,
             'progress_hooks': [self.progress_hook],
@@ -583,16 +774,14 @@ class YTClipperPro(App):
         if fmt == 'm4a':
             ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
             ydl_opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}]
+        elif fmt == '1080p':
+            ydl_opts['format'] = 'bestvideo[height<=1080]+bestaudio/best[height<=1080]'
+            ydl_opts['merge_output_format'] = 'mp4'
+        elif fmt == '480p':
+            ydl_opts['format'] = 'bestvideo[height<=480]+bestaudio/best[height<=480]'
+            ydl_opts['merge_output_format'] = 'mp4'
         else:
-            target_res = {'1080p': 1080, '720p': 720, '480p': 480}.get(fmt, 1080)
-            # Sintaks standar yt-dlp + format_sort res: agar otomatis memilih FHD/HD tajam (baik vertikal Shorts maupun horizontal)
-            ydl_opts['format'] = 'bestvideo+bestaudio/best'
-            ydl_opts['format_sort'] = [
-                f'res:{target_res}',
-                'vcodec:h264',
-                'acodec:m4a',
-                'ext:mp4:m4a',
-            ]
+            ydl_opts['format'] = 'bestvideo[height<=720]+bestaudio/best[height<=720]'
             ydl_opts['merge_output_format'] = 'mp4'
 
         if start and end:
@@ -612,280 +801,30 @@ class YTClipperPro(App):
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
-            Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({fmt.upper()})! Cek Download/YTClipper.', False, 100))
+            Clock.schedule_once(lambda dt: self.finish_ui('Selesai! Cek file di Download/YTClipper.', False, 100))
         except Exception as e:
-            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:100]
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
 
-    # ==================== HELPER HTTP AMAN (ANTI 'str' object has no attribute 'write') ====================
-    def safe_http_fetch(self, ydl, url, payload_dict=None):
-        try:
-            if payload_dict is not None:
-                req = yt_dlp.networking.Request(
-                    url,
-                    data=json.dumps(payload_dict).encode('utf-8'),
-                    headers={'Content-Type': 'application/json'},
-                )
-            else:
-                req = yt_dlp.networking.Request(url)
+    def update_status(self, msg, is_error, is_live=False, is_success=False):
+        self.status_label.text = msg
+        if is_error:
+            self.status_label.color = (1.0, 0.35, 0.38, 1)
+        elif is_success:
+            self.status_label.color = (0.25, 0.92, 0.48, 1)
+        elif is_live:
+            self.status_label.color = (0.40, 0.75, 1.0, 1)
+        else:
+            self.status_label.color = (0.75, 0.78, 0.85, 1)
 
-            res = ydl.urlopen(req)
-            if isinstance(res, str):
-                return res
-            if isinstance(res, bytes):
-                return res.decode('utf-8', errors='replace')
-            raw = res.read()
-            return raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
-        except Exception as e1:
-            if hasattr(e1, 'response') and e1.response is not None:
-                try:
-                    err_body = e1.response.read()
-                    if isinstance(err_body, bytes):
-                        err_body = err_body.decode('utf-8', errors='replace')
-                    return err_body
-                except Exception:
-                    pass
-
-            import ssl
-            import urllib.error
-            import urllib.request
-
-            ctx = ssl._create_unverified_context()
-            if payload_dict is not None:
-                u_req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload_dict).encode('utf-8'),
-                    headers={'Content-Type': 'application/json'},
-                    method='POST',
-                )
-            else:
-                u_req = urllib.request.Request(url, method='GET')
-
-            try:
-                with urllib.request.urlopen(u_req, context=ctx, timeout=30) as resp:
-                    return resp.read().decode('utf-8', errors='replace')
-            except urllib.error.HTTPError as he:
-                return he.read().decode('utf-8', errors='replace')
-
-    # ==================== OTAK AI (ZERO-DOWNLOAD TRANSCRIPT ANALYZER) ====================
-    def start_ai_analysis(self, instance):
-        url = self.url_input.text.strip()
-        api_key = self.api_input.text.strip()
-        model_id = self.get_active_model_id()
-
-        if not url:
-            self.update_status('Tempel tautan video YouTube dahulu!', True)
-            return
-        if not api_key:
-            self.update_status('Masukkan Gemini API Key terlebih dahulu!', True)
-            return
-
-        self.save_ai_settings()
-        self.ai_results_box.clear_widgets()
-        self.set_busy_state(True)
-        self.progress_bar.value = 25
-        self.update_status('Mengambil teks transkrip (Zero-Download, hemat kuota)...', False)
-
-        threading.Thread(
-            target=self.run_ai_analyzer,
-            args=(url, api_key, model_id),
-            daemon=True,
-        ).start()
-
-    def run_ai_analyzer(self, url, api_key, model_id):
-        try:
-            ydl_opts = {
-                'skip_download': True,
-                'writesubtitles': True,
-                'writeautomaticsub': True,
-                'subtitleslangs': ['id', 'en'],
-                'extractor_args': {'youtube': {'player_client': ['ios', 'android']}},
-                'quiet': True,
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                judul = info.get('title', 'Video YouTube')
-                subs = info.get('subtitles') or info.get('automatic_captions') or {}
-                sub_list = subs.get('id') or subs.get('en')
-
-                if not sub_list:
-                    Clock.schedule_once(
-                        lambda dt: self.finish_ui('Video ini tidak memiliki subtitle/transkrip.', True, 0)
-                    )
-                    return
-
-                sub_url = next((s['url'] for s in sub_list if s.get('ext') == 'json3'), sub_list[0]['url'])
-                sub_raw = self.safe_http_fetch(ydl, sub_url)
-                sub_data = json.loads(sub_raw)
-
-                baris = []
-                for event in sub_data.get('events', []):
-                    if 'segs' in event and 'tStartMs' in event:
-                        detik = int(event['tStartMs'] / 1000)
-                        teks = ''.join(seg.get('utf8', '') for seg in event['segs']).strip()
-                        if teks:
-                            m, s = divmod(detik, 60)
-                            baris.append(f'[{m:02d}:{s:02d}] {teks}')
-
-                transkrip = '\n'.join(baris)
-                if not transkrip.strip():
-                    Clock.schedule_once(lambda dt: self.finish_ui('Isi transkrip kosong.', True, 0))
-                    return
-
-                Clock.schedule_once(
-                    lambda dt: self.set_progress(65, f'Otak {model_id} sedang memilih momen Viral & Daging...')
-                )
-
-                endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}'
-                prompt = f"""
-                Kamu adalah editor konten Shorts/Reels profesional. Analisis transkrip video YouTube berjudul "{judul}".
-                Pilih 3 sampai 5 potongan terbaik (durasi ideal 30 sampai 60 detik per klip) yang:
-                1. Paling berpotensi VIRAL (hook kuat, memancing rasa penasaran, emosional, atau kontroversial).
-                2. Isinya paling DAGING & BERMANFAAT (tips inti, wawasan berharga, langkah praktis, atau cerita utama).
-
-                Wajib balas HANYA dengan JSON array valid tanpa teks tambahan atau markdown:
-                [
-                  {{
-                    "judul": "Judul menarik untuk klip ini",
-                    "tipe": "VIRAL" atau "DAGING",
-                    "start": "MM:SS",
-                    "end": "MM:SS",
-                    "alasan": "Alasan singkat 1-2 kalimat kenapa bagian ini menarik"
-                  }}
-                ]
-
-                Transkrip:
-                {transkrip[:30000]}
-                """
-
-                payload = {
-                    'contents': [{'parts': [{'text': prompt}]}],
-                    'generationConfig': {'temperature': 0.4},
-                }
-
-                resp_raw = self.safe_http_fetch(ydl, endpoint, payload)
-                res_json = json.loads(resp_raw)
-
-            if 'error' in res_json:
-                err_msg = res_json['error'].get('message', 'API Error')[:85]
-                Clock.schedule_once(lambda dt: self.finish_ui(f'API Error: {err_msg}', True, 0))
-                return
-
-            raw_text = res_json['candidates'][0]['content']['parts'][0]['text']
-            clean_json = raw_text.replace('```json', '').replace('```', '').strip()
-            clips = json.loads(clean_json)
-
-            Clock.schedule_once(lambda dt: self.render_ai_cards(url, clips))
-            Clock.schedule_once(
-                lambda dt: self.finish_ui(
-                    f'Selesai! {model_id} menemukan {len(clips)} klip. Belum ada video terunduh.',
-                    False,
-                    100,
-                )
-            )
-        except Exception as e:
-            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:95]
-            Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal Analisis AI: {err_clean}', True, 0))
-
-    def render_ai_cards(self, url, clips):
-        self.ai_results_box.clear_widgets()
-        for idx, clip in enumerate(clips, 1):
-            tipe = str(clip.get('tipe', 'VIRAL')).upper()
-            judul = clip.get('judul', f'Klip Rekomendasi #{idx}')
-            start_t = clip.get('start', '00:00')
-            end_t = clip.get('end', '00:45')
-            alasan = clip.get('alasan', '')
-
-            is_daging = 'DAGING' in tipe
-            badge_color = '#34d399' if is_daging else '#fb7185'
-            badge_text = 'ISI DAGING' if is_daging else 'VIRAL HOOK'
-            dl_btn_color = (0.12, 0.68, 0.42, 1) if is_daging else (0.88, 0.16, 0.22, 1)
-
-            card = ModernCard(bg_color=(0.11, 0.11, 0.15, 1))
-
-            top_row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
-            lbl_badge = Label(
-                text=f'[b][color={badge_color}]{badge_text}[/color][/b]',
-                markup=True,
-                font_size='11sp',
-                halign='left',
-                valign='middle',
-            )
-            lbl_badge.bind(size=lbl_badge.setter('text_size'))
-
-            lbl_time = Label(
-                text=f'[b]{start_t} - {end_t}[/b]',
-                markup=True,
-                font_size='11sp',
-                color=(0.82, 0.84, 0.90, 1),
-                halign='right',
-                valign='middle',
-            )
-            lbl_time.bind(size=lbl_time.setter('text_size'))
-            top_row.add_widget(lbl_badge)
-            top_row.add_widget(lbl_time)
-            card.add_widget(top_row)
-
-            lbl_title = Label(
-                text=f'[b]{judul}[/b]',
-                markup=True,
-                font_size='14sp',
-                color=(0.96, 0.96, 0.98, 1),
-                size_hint_y=None,
-                halign='left',
-                valign='top',
-            )
-            lbl_title.bind(width=lambda inst, val: setattr(inst, 'text_size', (val, None)))
-            lbl_title.bind(texture_size=lambda inst, val: setattr(inst, 'height', val[1] + dp(2)))
-            card.add_widget(lbl_title)
-
-            lbl_reason = Label(
-                text=alasan,
-                font_size='12sp',
-                color=(0.64, 0.66, 0.72, 1),
-                size_hint_y=None,
-                halign='left',
-                valign='top',
-            )
-            lbl_reason.bind(width=lambda inst, val: setattr(inst, 'text_size', (val, None)))
-            lbl_reason.bind(texture_size=lambda inst, val: setattr(inst, 'height', val[1] + dp(4)))
-            card.add_widget(lbl_reason)
-
-            act_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(40))
-            btn_edit = RoundedButton(
-                text='EDIT MANUAL',
-                font_size='11sp',
-                bold=True,
-                btn_color=(0.20, 0.21, 0.27, 1),
-                radius=10,
-                size_hint_x=0.44,
-            )
-            btn_edit.bind(on_press=lambda inst, s=start_t, e=end_t: self.send_to_manual(s, e))
-
-            btn_dl = RoundedButton(
-                text=f'UNDUH KLIP #{idx}',
-                font_size='11sp',
-                bold=True,
-                btn_color=dl_btn_color,
-                radius=10,
-                size_hint_x=0.56,
-            )
-            btn_dl.bind(
-                on_press=lambda inst, u=url, s=start_t, e=end_t, i=idx, t=judul: self.start_ai_clip_download(u, s, e, i, t)
-            )
-
-            act_row.add_widget(btn_edit)
-            act_row.add_widget(btn_dl)
-            card.add_widget(act_row)
-
-            self.ai_results_box.add_widget(card)
-
-    def send_to_manual(self, start_t, end_t):
-        self.start_input.text = start_t
-        self.end_input.text = end_t
-        self.switch_mode('manual')
-        self.update_status(f'Waktu {start_t} - {end_t} dipindahkan ke Mode Manual.', False)
+    def finish_ui(self, msg, is_error, prog_val=0):
+        self.is_busy = False
+        self.dl_btn.disabled = False
+        self.dl_btn.set_color((0.90, 0.15, 0.22, 1))
+        self.dl_btn.text = 'MULAI UNDUH SEKARANG'
+        self.progress_bar.value = prog_val
+        self.update_status(msg, is_error, is_success=not is_error)
 
 
 if __name__ == '__main__':
-    YTClipperPro().run()
+    YTClipperProAI().run()
