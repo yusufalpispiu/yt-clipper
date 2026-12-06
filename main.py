@@ -19,6 +19,16 @@ _orig_getaddrinfo = socket.getaddrinfo
 _dns_cache = {}
 _dns_lock = threading.Lock()
 
+_EMERGENCY_IPV6 = {
+    'www.youtube.com': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
+    'youtube.com': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
+    'm.youtube.com': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
+    'youtu.be': ['2404:6800:4003:c00::be', '2404:6800:4003:c02::5b'],
+    'youtubei.googleapis.com': ['2404:6800:4003:c00::5f'],
+    'www.googleapis.com': ['2404:6800:4003:c00::5f'],
+    'generativelanguage.googleapis.com': ['2404:6800:4003:c00::5f'],
+}
+
 _EMERGENCY_IPS = {
     'www.youtube.com': ['142.250.190.78', '172.217.194.91'],
     'youtube.com': ['142.250.190.78', '172.217.194.91'],
@@ -30,16 +40,27 @@ _EMERGENCY_IPS = {
 }
 
 
-def _udp_dns_query(hostname, dns_server='8.8.8.8', timeout=2.5):
+def _ipv4_to_nat64(ipv4):
+    try:
+        p = [int(x) for x in ipv4.split('.')]
+        if len(p) == 4:
+            return f'64:ff9b::{p[0]:02x}{p[1]:02x}:{p[2]:02x}{p[3]:02x}'
+    except Exception:
+        pass
+    return None
+
+
+def _udp_dns_query(hostname, dns_server='8.8.8.8', qtype=1, timeout=2.5):
     try:
         txid = os.urandom(2)
         qname = b''.join(
             bytes([len(part)]) + part.encode('ascii')
             for part in hostname.strip('.').split('.') if part
         ) + b'\x00'
-        packet = txid + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + qname + b'\x00\x01\x00\x01'
+        packet = txid + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + qname + qtype.to_bytes(2, 'big') + b'\x00\x01'
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        fam = socket.AF_INET6 if ':' in dns_server else socket.AF_INET
+        sock = socket.socket(fam, socket.SOCK_DGRAM)
         sock.settimeout(timeout)
         try:
             sock.sendto(packet, (dns_server, 53))
@@ -79,14 +100,16 @@ def _udp_dns_query(hostname, dns_server='8.8.8.8', timeout=2.5):
             rdlength = int.from_bytes(resp[pos + 8:pos + 10], 'big')
             pos += 10
             if rtype == 1 and rdlength == 4 and pos + 4 <= len(resp):
-                ips.append(socket.inet_ntoa(resp[pos:pos + 4]))
+                ips.append((socket.AF_INET, socket.inet_ntoa(resp[pos:pos + 4])))
+            elif rtype == 28 and rdlength == 16 and pos + 16 <= len(resp):
+                ips.append((socket.AF_INET6, socket.inet_ntop(socket.AF_INET6, resp[pos:pos + 16])))
             pos += rdlength
         return ips
     except Exception:
         return []
 
 
-def _resolve_via_doh(hostname):
+def _resolve_dual_stack(hostname):
     now = time.time()
     host_l = hostname.lower().strip('.')
     with _dns_lock:
@@ -94,46 +117,69 @@ def _resolve_via_doh(hostname):
         if cached and (now - cached[0]) < 600:
             return cached[1]
 
-    for dns_ip in ('8.8.8.8', '1.1.1.1', '9.9.9.9', '208.67.222.222', '8.8.4.4'):
-        ips = _udp_dns_query(host_l, dns_ip, timeout=2.5)
-        if ips:
-            with _dns_lock:
-                _dns_cache[host_l] = (now, ips)
-            return ips
+    found = []
+    dns_servers = ('2001:4860:4860::8888', '2606:4700:4700::1111', '8.8.8.8', '1.1.1.1', '9.9.9.9')
+    for dns_ip in dns_servers:
+        v6_res = _udp_dns_query(host_l, dns_ip, qtype=28, timeout=2.0)
+        v4_res = _udp_dns_query(host_l, dns_ip, qtype=1, timeout=2.0)
+        if v6_res or v4_res:
+            found.extend(v6_res)
+            for fam, ip4 in v4_res:
+                nat64 = _ipv4_to_nat64(ip4)
+                if nat64:
+                    found.append((socket.AF_INET6, nat64))
+                found.append((fam, ip4))
+            break
 
-    ctx = ssl._create_unverified_context()
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=ctx)
-    )
-    doh_urls = [
-        f'https://1.1.1.1/dns-query?name={host_l}&type=A',
-        f'https://8.8.8.8/resolve?name={host_l}&type=A',
-        f'https://1.0.0.1/dns-query?name={host_l}&type=A',
-    ]
-    for url in doh_urls:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={'Accept': 'application/dns-json', 'User-Agent': 'YTClipperPro/2.1'}
-            )
-            with opener.open(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode('utf-8', errors='ignore'))
-                ips = [
-                    ans['data'].strip()
-                    for ans in data.get('Answer', [])
-                    if ans.get('type') == 1 and ans.get('data')
-                ]
-                if ips:
-                    with _dns_lock:
-                        _dns_cache[host_l] = (now, ips)
-                    return ips
-        except Exception:
-            continue
+    if not found:
+        ctx = ssl._create_unverified_context()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx)
+        )
+        doh_urls = [
+            f'https://[2606:4700:4700::1111]/dns-query?name={host_l}&type=AAAA',
+            f'https://[2606:4700:4700::1111]/dns-query?name={host_l}&type=A',
+            f'https://1.1.1.1/dns-query?name={host_l}&type=AAAA',
+            f'https://1.1.1.1/dns-query?name={host_l}&type=A',
+            f'https://8.8.8.8/resolve?name={host_l}&type=A',
+        ]
+        for url in doh_urls:
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={'Accept': 'application/dns-json', 'User-Agent': 'YTClipperPro/2.1'}
+                )
+                with opener.open(req, timeout=4) as resp:
+                    data = json.loads(resp.read().decode('utf-8', errors='ignore'))
+                    for ans in data.get('Answer', []):
+                        atype = ans.get('type')
+                        adata = (ans.get('data') or '').strip()
+                        if atype == 28 and adata:
+                            found.append((socket.AF_INET6, adata))
+                        elif atype == 1 and adata:
+                            nat64 = _ipv4_to_nat64(adata)
+                            if nat64:
+                                found.append((socket.AF_INET6, nat64))
+                            found.append((socket.AF_INET, adata))
+                if found:
+                    break
+            except Exception:
+                continue
 
-    if host_l in _EMERGENCY_IPS:
-        return _EMERGENCY_IPS[host_l]
-    return []
+    if not found:
+        for ip6 in _EMERGENCY_IPV6.get(host_l, []):
+            found.append((socket.AF_INET6, ip6))
+        for ip4 in _EMERGENCY_IPS.get(host_l, []):
+            nat64 = _ipv4_to_nat64(ip4)
+            if nat64:
+                found.append((socket.AF_INET6, nat64))
+            found.append((socket.AF_INET, ip4))
+
+    if found:
+        with _dns_lock:
+            _dns_cache[host_l] = (now, found)
+    return found
 
 
 def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
@@ -143,23 +189,18 @@ def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         return _orig_getaddrinfo(host, port, family, type, proto, flags)
 
     try:
-        res = _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
-        if res:
-            return res
-    except Exception:
-        pass
-
-    try:
         res = _orig_getaddrinfo(host, port, family, type, proto, flags)
         if res:
             return res
     except Exception as orig_err:
-        ips = _resolve_via_doh(host)
-        if ips:
+        targets = _resolve_dual_stack(host)
+        if targets:
             results = []
-            for ip in ips:
+            for fam, ip in targets:
+                if family not in (0, socket.AF_UNSPEC) and fam != family:
+                    continue
                 try:
-                    results.extend(_orig_getaddrinfo(ip, port, socket.AF_INET, type, proto, flags))
+                    results.extend(_orig_getaddrinfo(ip, port, fam, type, proto, flags))
                 except Exception:
                     pass
             if results:
@@ -722,7 +763,7 @@ class YTClipperProAI(App):
             font_size='11.5sp',
             color=(0.75, 0.78, 0.85, 1),
             size_hint_y=None,
-            height=dp(58),
+            height=dp(74),
             halign='center',
             valign='middle'
         )
@@ -1215,7 +1256,8 @@ class YTClipperProAI(App):
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
         except Exception as e:
-            err_msg = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:135]
+            err_msg = re.sub(r'\x1b\[[0-9;]*m', '', str(e))
+            err_msg = err_msg.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')[:165]
             Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_msg}'))
 
     def fail_ai_ui(self, msg):
@@ -1863,7 +1905,8 @@ class YTClipperProAI(App):
                             pass
 
         if last_error is not None:
-            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))[:135]
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))
+            err_clean = err_clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')[:165]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
             return
 
