@@ -1,9 +1,11 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
@@ -517,6 +519,15 @@ class YTClipperProAI(App):
             return parts[0] * 3600 + parts[1] * 60 + parts[2]
         return int(parts[0])
 
+    def make_unique_path(self, directory, filename):
+        base, ext = os.path.splitext(filename)
+        candidate = os.path.join(directory, filename)
+        counter = 2
+        while os.path.exists(candidate):
+            candidate = os.path.join(directory, f'{base} ({counter}){ext}')
+            counter += 1
+        return candidate
+
     def start_ai_analysis(self, instance):
         if self.is_busy:
             return
@@ -902,62 +913,67 @@ class YTClipperProAI(App):
             self.update_status('Isi kedua waktu (Mulai & Selesai) atau kosongkan.', True)
             return
 
-        self.is_busy = True
-        self.dl_btn.disabled = True
-        self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
-        self.dl_btn.text = 'SEDANG MEMPROSES...'
-        self.progress_bar.value = 10
-        self.update_status('Mengambil stream resolusi tinggi dari YouTube...', False, is_live=True)
-
-        threading.Thread(
-            target=self.run_ytdlp,
-            args=(url, start, end, self.selected_format, prefix),
-            daemon=True
-        ).start()
-
-    def run_ytdlp(self, url, start, end, fmt, prefix):
-        base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
-        os.makedirs(base_dir, exist_ok=True)
         is_cutting = bool(start and end)
-
+        s_sec, e_sec = 0, 0
         if is_cutting:
             try:
                 s_sec = self.time_to_sec(start)
                 e_sec = self.time_to_sec(end)
                 if e_sec <= s_sec:
-                    Clock.schedule_once(lambda dt: self.finish_ui('Waktu Selesai harus lebih besar dari Mulai!', True))
+                    self.update_status('Waktu Selesai harus lebih besar dari Mulai!', True)
                     return
             except Exception:
-                Clock.schedule_once(lambda dt: self.finish_ui('Format waktu salah! Gunakan MM:SS (01:25).', True))
+                self.update_status('Format waktu salah! Gunakan MM:SS (contoh 01:25).', True)
                 return
 
-        temp_tag = f'_raw_{os.getpid()}_' if is_cutting else prefix
+        self.is_busy = True
+        self.dl_btn.disabled = True
+        self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
+        self.dl_btn.text = 'SEDANG MEMPROSES...'
+        self.progress_bar.value = 10
+        self.update_status('Menghubungkan ke server YouTube...', False, is_live=True)
+
+        threading.Thread(
+            target=self.run_ytdlp,
+            args=(url, start, end, s_sec, e_sec, is_cutting, self.selected_format, prefix),
+            daemon=True
+        ).start()
+
+    def run_ytdlp(self, url, start, end, s_sec, e_sec, is_cutting, fmt, prefix):
+        base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
+        os.makedirs(base_dir, exist_ok=True)
+
+        temp_tag = f'_tmp_{int(time.time())}_'
+        res_tag = f'[{fmt.upper()}]'
+
         if fmt == 'm4a':
             fmt_str = 'bestaudio[ext=m4a]/bestaudio/best'
-        elif fmt == '1080p':
-            fmt_str = 'bestvideo[height<=1080][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio[ext=m4a]/best[height<=1080]/best'
-        elif fmt == '480p':
-            fmt_str = 'bestvideo[height<=480][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio[ext=m4a]/best[height<=480]/best'
+            fmt_sort = ['acodec:m4a', 'abr']
         else:
-            fmt_str = 'bestvideo[height<=720][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio[ext=m4a]/best[height<=720]/best'
+            target_res = '1080' if fmt == '1080p' else ('480' if fmt == '480p' else '720')
+            fmt_str = 'bestvideo+bestaudio/best'
+            fmt_sort = [f'res:{target_res}', 'vcodec:h264', 'acodec:m4a', 'ext:mp4:m4a']
 
         client_profiles = [
-            ['android', 'web'],
-            ['visionos', 'web_embedded', 'mweb'],
+            ['visionos', 'ios_producer'],
+            None,
             ['tv_embedded', 'mweb'],
-            None
+            ['android', 'web']
         ]
 
         downloaded_file = None
+        actual_res_label = 'Audio M4A' if fmt == 'm4a' else fmt.upper()
         last_error = None
 
         for idx, clients in enumerate(client_profiles):
             ydl_opts = {
-                'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).55s.%(ext)s'),
+                'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).50s.%(ext)s'),
                 'noplaylist': True,
+                'overwrites': True,
                 'socket_timeout': 25,
                 'retries': 2,
                 'format': fmt_str,
+                'format_sort': fmt_sort,
                 'logger': LiveLogger(self.log_to_ui),
                 'noprogress': False,
                 'progress_hooks': [self.progress_hook],
@@ -972,6 +988,11 @@ class YTClipperProAI(App):
                     self.log_to_ui(f'Mencoba jalur alternatif YouTube (#{idx + 1})...')
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
+                    if fmt != 'm4a' and info:
+                        w = info.get('width')
+                        h = info.get('height')
+                        if w and h:
+                            actual_res_label = f'{w}x{h} MP4'
                     downloaded_file = ydl.prepare_filename(info)
                     if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
                         downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
@@ -980,7 +1001,7 @@ class YTClipperProAI(App):
             except Exception as e:
                 last_error = e
                 for f in os.listdir(base_dir):
-                    if f.endswith('.part') or f.endswith('.ytdl'):
+                    if f.startswith(temp_tag) or f.endswith('.part') or f.endswith('.ytdl'):
                         try:
                             os.remove(os.path.join(base_dir, f))
                         except Exception:
@@ -992,16 +1013,45 @@ class YTClipperProAI(App):
             return
 
         try:
-            if is_cutting:
-                self.log_to_ui(f'Memotong klip lokal {start} - {end}...')
-                if not downloaded_file or not os.path.exists(downloaded_file):
-                    candidates = [os.path.join(base_dir, f) for f in os.listdir(base_dir) if f.startswith(temp_tag)]
-                    if candidates:
-                        downloaded_file = candidates[0]
+            if not downloaded_file or not os.path.exists(downloaded_file):
+                candidates = [os.path.join(base_dir, f) for f in os.listdir(base_dir) if f.startswith(temp_tag)]
+                if candidates:
+                    downloaded_file = candidates[0]
 
-                clean_base = os.path.basename(downloaded_file).replace(temp_tag, prefix)
-                actual_ext = os.path.splitext(downloaded_file)[1] or ('.m4a' if fmt == 'm4a' else '.mp4')
-                final_path = os.path.join(base_dir, os.path.splitext(clean_base)[0] + f'_{start.replace(":", "")}-{end.replace(":", "")}{actual_ext}')
+            raw_name = os.path.basename(downloaded_file)
+            if raw_name.startswith(temp_tag):
+                raw_name = raw_name[len(temp_tag):]
+            base_title = os.path.splitext(raw_name)[0]
+            cut_suffix = f'_{start.replace(":", "")}-{end.replace(":", "")}' if is_cutting else ''
+
+            if fmt == 'm4a':
+                self.log_to_ui('Mengonversi ke audio murni M4A...')
+                desired_name = f'{prefix}{base_title} {res_tag}{cut_suffix}.m4a'
+                final_path = self.make_unique_path(base_dir, desired_name)
+
+                trim_args = ['-ss', str(s_sec), '-to', str(e_sec)] if is_cutting else []
+                is_already_m4a = downloaded_file.lower().endswith('.m4a')
+                audio_codec_args = ['-c:a', 'copy'] if is_already_m4a else ['-c:a', 'aac', '-b:a', '192k']
+
+                cmd = ['ffmpeg', '-y', *trim_args, '-i', downloaded_file, '-vn', *audio_codec_args, final_path]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode != 0 or not os.path.exists(final_path):
+                    cmd_fallback = ['ffmpeg', '-y', *trim_args, '-i', downloaded_file, '-vn', '-c:a', 'aac', '-b:a', '192k', final_path]
+                    proc = subprocess.run(cmd_fallback, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    if proc.returncode != 0 or not os.path.exists(final_path):
+                        raise RuntimeError('Gagal mengekstrak audio M4A pada perangkat.')
+
+                if os.path.exists(downloaded_file):
+                    try:
+                        os.remove(downloaded_file)
+                    except Exception:
+                        pass
+
+            elif is_cutting:
+                self.log_to_ui(f'Memotong klip lokal {start} - {end}...')
+                actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
+                desired_name = f'{prefix}{base_title} {res_tag}{cut_suffix}{actual_ext}'
+                final_path = self.make_unique_path(base_dir, desired_name)
 
                 cmd = [
                     'ffmpeg', '-y',
@@ -1022,7 +1072,14 @@ class YTClipperProAI(App):
                     except Exception:
                         pass
 
-            Clock.schedule_once(lambda dt: self.finish_ui('Selesai! Cek file di Download/YTClipper.', False, 100))
+            else:
+                actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
+                desired_name = f'{prefix}{base_title} {res_tag}{actual_ext}'
+                final_path = self.make_unique_path(base_dir, desired_name)
+                shutil.move(downloaded_file, final_path)
+
+            saved_name = os.path.basename(final_path)
+            Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({actual_res_label}): {saved_name[:38]}', False, 100))
         except Exception as e:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
