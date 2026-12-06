@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import ssl
 import sys
 import threading
 import urllib.error
@@ -22,6 +23,12 @@ from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 import yt_dlp
+
+try:
+    import certifi
+    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    SSL_CTX = ssl._create_unverified_context()
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, 'w')
@@ -152,7 +159,7 @@ class YTClipperProAI(App):
             bold=True,
             color=(0.72, 0.54, 1.0, 1),
             size_hint_x=None,
-            width=dp(120),
+            width=dp(135),
             halign='right',
             valign='middle'
         )
@@ -243,12 +250,44 @@ class YTClipperProAI(App):
         ai_top.add_widget(zero_dl_lbl)
         self.panel_ai.add_widget(ai_top)
 
-        self.panel_ai.add_widget(self.make_lbl('Pilih Otak Model Gemini:', 11, (0.62, 0.64, 0.70, 1), 16))
-        self.model_spinner = Spinner(
-            text='gemini-2.5-flash',
-            values=('gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash', 'Custom Model ID...'),
+        self.panel_ai.add_widget(self.make_lbl('1. Pilih Provider AI:', 11, (0.62, 0.64, 0.70, 1), 16))
+        self.provider_models = {
+            'Google Gemini': ('gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash', 'Custom Model ID...'),
+            'Groq (Super Cepat)': ('llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768', 'Custom Model ID...'),
+            'OpenAI (ChatGPT)': ('gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'Custom Model ID...'),
+            'DeepSeek': ('deepseek-chat', 'deepseek-reasoner', 'Custom Model ID...'),
+            'OpenRouter': ('google/gemini-2.5-flash', 'anthropic/claude-3.5-sonnet', 'deepseek/deepseek-chat', 'Custom Model ID...'),
+        }
+
+        saved_provider = self.store.get('auth')['provider'] if (self.store.exists('auth') and 'provider' in self.store.get('auth')) else 'Google Gemini'
+        if saved_provider not in self.provider_models:
+            saved_provider = 'Google Gemini'
+
+        self.provider_spinner = Spinner(
+            text=saved_provider,
+            values=tuple(self.provider_models.keys()),
             size_hint_y=None,
-            height=dp(44),
+            height=dp(42),
+            background_normal='',
+            background_color=(0.18, 0.16, 0.26, 1),
+            color=(0.95, 0.95, 0.98, 1),
+            font_size='13sp',
+            bold=True
+        )
+        self.provider_spinner.bind(text=self.on_provider_selected)
+        self.panel_ai.add_widget(self.provider_spinner)
+
+        self.panel_ai.add_widget(self.make_lbl('2. Pilih Model AI:', 11, (0.62, 0.64, 0.70, 1), 16))
+        initial_models = self.provider_models[saved_provider]
+        saved_model = self.store.get('auth')['model'] if (self.store.exists('auth') and 'model' in self.store.get('auth')) else initial_models[0]
+        if saved_model not in initial_models:
+            saved_model = initial_models[0]
+
+        self.model_spinner = Spinner(
+            text=saved_model,
+            values=initial_models,
+            size_hint_y=None,
+            height=dp(42),
             background_normal='',
             background_color=(0.16, 0.16, 0.22, 1),
             color=(0.95, 0.95, 0.98, 1),
@@ -259,14 +298,14 @@ class YTClipperProAI(App):
         self.panel_ai.add_widget(self.model_spinner)
 
         self.custom_model_box = BoxLayout(orientation='vertical', size_hint_y=None, height=0, opacity=0)
-        self.custom_model_input = StyledInput(hint_text='Ketik Model ID (misal: gemini-2.5-flash)')
+        self.custom_model_input = StyledInput(hint_text='Ketik nama model persis (misal: gpt-4o-mini)')
         self.custom_model_input.bind(text=lambda inst, val: self.update_badge())
         self.custom_model_box.add_widget(self.custom_model_input)
         self.panel_ai.add_widget(self.custom_model_box)
 
         saved_key = self.store.get('auth')['api_key'] if self.store.exists('auth') else ''
         key_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(46))
-        self.api_key_input = StyledInput(text=saved_key, password=True, hint_text='Tempel Gemini API Key...')
+        self.api_key_input = StyledInput(text=saved_key, password=True, hint_text='Tempel API Key Provider...')
         self.api_key_input.height = dp(46)
         btn_save_key = RoundedButton(text='SIMPAN KEY', font_size='11.5sp', bold=True, btn_color=(0.18, 0.18, 0.24, 1), radius=10, size_hint_x=None, width=dp(96))
         btn_save_key.bind(on_press=self.save_api_key)
@@ -360,6 +399,7 @@ class YTClipperProAI(App):
         card_status.add_widget(self.status_label)
         self.main_box.add_widget(card_status)
 
+        self.update_badge()
         root.add_widget(self.main_box)
         return root
 
@@ -394,6 +434,12 @@ class YTClipperProAI(App):
             self.tab_manual_btn.set_color((0.14, 0.14, 0.19, 1))
             self.mode_container.add_widget(self.panel_ai)
 
+    def on_provider_selected(self, spinner, provider_name):
+        models = self.provider_models.get(provider_name, ('gemini-2.5-flash', 'Custom Model ID...'))
+        self.model_spinner.values = models
+        self.model_spinner.text = models[0]
+        self.on_model_selected(self.model_spinner, models[0])
+
     def on_model_selected(self, spinner, text):
         if text == 'Custom Model ID...':
             self.custom_model_box.height = dp(50)
@@ -410,15 +456,20 @@ class YTClipperProAI(App):
         return self.model_spinner.text
 
     def update_badge(self):
-        self.model_badge.text = self.get_active_model().upper()
+        self.model_badge.text = self.get_active_model().split('/')[-1].upper()[:18]
 
     def save_api_key(self, instance):
         key = self.api_key_input.text.strip()
         if not key:
-            self.update_status('Masukkan Gemini API Key terlebih dahulu!', True)
+            self.update_status('Masukkan API Key terlebih dahulu!', True)
             return
-        self.store.put('auth', api_key=key)
-        self.update_status('Gemini API Key tersimpan di HP.', False, is_success=True)
+        self.store.put(
+            'auth',
+            api_key=key,
+            provider=self.provider_spinner.text,
+            model=self.get_active_model()
+        )
+        self.update_status(f'API Key & model {self.provider_spinner.text} tersimpan.', False, is_success=True)
 
     def show_empty_ai_placeholder(self):
         self.ai_results_box.clear_widgets()
@@ -481,13 +532,14 @@ class YTClipperProAI(App):
             return
         url = self.url_input.text.strip()
         api_key = self.api_key_input.text.strip()
+        provider = self.provider_spinner.text
         model_id = self.get_active_model()
 
         if not url:
             self.update_status('Masukkan tautan video YouTube dahulu!', True)
             return
         if not api_key:
-            self.update_status('Masukkan Gemini API Key lalu klik Simpan Key!', True)
+            self.update_status(f'Masukkan API Key {provider} lalu klik Simpan Key!', True)
             return
 
         self.is_busy = True
@@ -499,7 +551,7 @@ class YTClipperProAI(App):
 
         threading.Thread(
             target=self.run_ai_pipeline,
-            args=(url, api_key, model_id),
+            args=(url, api_key, provider, model_id),
             daemon=True
         ).start()
 
@@ -540,7 +592,7 @@ class YTClipperProAI(App):
                 json3_url = chosen_tracks[0].get('url')
 
             req = urllib.request.Request(json3_url, headers={'User-Agent': 'Mozilla/5.0'})
-            raw_data = urllib.request.urlopen(req, timeout=15).read().decode('utf-8', errors='ignore')
+            raw_data = urllib.request.urlopen(req, timeout=15, context=SSL_CTX).read().decode('utf-8', errors='ignore')
 
             lines = []
             try:
@@ -560,21 +612,8 @@ class YTClipperProAI(App):
                 transcript_joined = transcript_joined[:28000]
             return title, duration, transcript_joined
 
-    def run_ai_pipeline(self, url, api_key, model_id):
-        try:
-            title, duration, transcript = self.fetch_transcript_text(url)
-            Clock.schedule_once(lambda dt: self.set_progress(60, f'[{model_id}] Menganalisis hook viral & isi daging...'))
-
-            prompt = (
-                f'Kamu adalah editor video profesional untuk YouTube Shorts, Reels, dan TikTok. '
-                f'Berikut transkrip video berjudul "{title}" (durasi {self.sec_to_mmss(duration)}):\n\n'
-                f'{transcript}\n\n'
-                f'Temukan 4 potongan segmen terbaik (durasi masing-masing 30-75 detik) yang terdiri dari kategori '
-                f'"VIRAL" (hook emosional/kontroversial/memancing rasa penasaran) dan "DAGING" (ilmu padat/langkah praktis). '
-                f'Balas HANYA dalam format JSON array valid tanpa markdown dengan struktur persis:\n'
-                f'[{{"type": "VIRAL", "title": "Judul Singkat Menarik", "start": "MM:SS", "end": "MM:SS", "reason": "Alasan singkat 1 kalimat"}}]'
-            )
-
+    def call_ai_provider(self, provider, model_id, api_key, prompt):
+        if provider == 'Google Gemini':
             endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}'
             payload = {
                 'contents': [{'parts': [{'text': prompt}]}],
@@ -586,14 +625,63 @@ class YTClipperProAI(App):
                 headers={'Content-Type': 'application/json'},
                 method='POST'
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=35, context=SSL_CTX) as resp:
                 res_json = json.loads(resp.read().decode('utf-8'))
+            return res_json['candidates'][0]['content']['parts'][0]['text'].strip()
 
-            raw_text = res_json['candidates'][0]['content']['parts'][0]['text'].strip()
-            raw_text = re.sub(r'^```json\s*|\s*```$', '', raw_text, flags=re.MULTILINE).strip()
+        endpoint_map = {
+            'Groq (Super Cepat)': 'https://api.groq.com/openai/v1/chat/completions',
+            'OpenAI (ChatGPT)': 'https://api.openai.com/v1/chat/completions',
+            'DeepSeek': 'https://api.deepseek.com/chat/completions',
+            'OpenRouter': 'https://openrouter.ai/api/v1/chat/completions',
+        }
+        endpoint = endpoint_map.get(provider, 'https://api.openai.com/v1/chat/completions')
+        payload = {
+            'model': model_id,
+            'messages': [
+                {'role': 'system', 'content': 'Kamu adalah editor video profesional. Selalu jawab hanya dalam JSON array valid tanpa markdown.'},
+                {'role': 'user', 'content': prompt}
+            ],
+            'temperature': 0.4
+        }
+        headers = {
+            'Content-Type': 'application/json',
+            'Authorization': f'Bearer {api_key}',
+            'User-Agent': 'YTClipperPro/2.0'
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode('utf-8'),
+            headers=headers,
+            method='POST'
+        )
+        with urllib.request.urlopen(req, timeout=35, context=SSL_CTX) as resp:
+            res_json = json.loads(resp.read().decode('utf-8'))
+        return res_json['choices'][0]['message']['content'].strip()
+
+    def run_ai_pipeline(self, url, api_key, provider, model_id):
+        try:
+            title, duration, transcript = self.fetch_transcript_text(url)
+            Clock.schedule_once(lambda dt: self.set_progress(60, f'[{provider}] Menganalisis hook viral & isi daging...'))
+
+            prompt = (
+                f'Kamu adalah editor video profesional untuk YouTube Shorts, Reels, dan TikTok. '
+                f'Berikut transkrip video berjudul "{title}" (durasi {self.sec_to_mmss(duration)}):\n\n'
+                f'{transcript}\n\n'
+                f'Temukan 4 potongan segmen terbaik (durasi masing-masing 30-75 detik) yang terdiri dari kategori '
+                f'"VIRAL" (hook emosional/kontroversial/memancing rasa penasaran) dan "DAGING" (ilmu padat/langkah praktis). '
+                f'Balas HANYA dalam format JSON array valid tanpa markdown dengan struktur persis:\n'
+                f'[{{"type": "VIRAL", "title": "Judul Singkat Menarik", "start": "MM:SS", "end": "MM:SS", "reason": "Alasan singkat 1 kalimat"}}]'
+            )
+
+            raw_text = self.call_ai_provider(provider, model_id, api_key, prompt)
+            raw_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_text, flags=re.MULTILINE).strip()
+            match = re.search(r'\[.*\]', raw_text, flags=re.DOTALL)
+            if match:
+                raw_text = match.group(0)
             clips = json.loads(raw_text)
 
-            Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, model_id))
+            Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {model_id}'))
         except urllib.error.HTTPError as e:
             err_body = e.read().decode('utf-8', errors='ignore')[:90]
             Clock.schedule_once(lambda dt: self.fail_ai_ui(f'API Error ({e.code}): {err_body}'))
