@@ -4,7 +4,6 @@ import re
 import subprocess
 import sys
 import threading
-import urllib.error
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
@@ -243,7 +242,7 @@ class YTClipperProAI(App):
 
         self.panel_ai.add_widget(self.make_lbl('1. Pilih Provider AI:', 11, (0.62, 0.64, 0.70, 1), 16))
         self.provider_models = {
-            'Google Gemini': ('gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash', 'Custom Model ID...'),
+            'Google Gemini': ('gemini-2.5-flash', 'gemini-3-flash-preview', 'gemini-2.5-pro', 'gemini-2.0-flash', 'Auto-Detect Model Aktif', 'Custom Model ID...'),
             'Groq (Super Cepat)': ('llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768', 'Custom Model ID...'),
             'OpenAI (ChatGPT)': ('gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'Custom Model ID...'),
             'DeepSeek': ('deepseek-chat', 'deepseek-reasoner', 'Custom Model ID...'),
@@ -289,7 +288,7 @@ class YTClipperProAI(App):
         self.panel_ai.add_widget(self.model_spinner)
 
         self.custom_model_box = BoxLayout(orientation='vertical', size_hint_y=None, height=0, opacity=0)
-        self.custom_model_input = StyledInput(hint_text='Ketik nama model persis (misal: gpt-4o-mini)')
+        self.custom_model_input = StyledInput(hint_text='Ketik nama model persis (misal: gemini-2.5-flash)')
         self.custom_model_input.bind(text=lambda inst, val: self.update_badge())
         self.custom_model_box.add_widget(self.custom_model_input)
         self.panel_ai.add_widget(self.custom_model_box)
@@ -554,7 +553,7 @@ class YTClipperProAI(App):
             'writesubtitles': True,
             'writeautomaticsub': True,
             'subtitleslangs': ['id', 'en'],
-            'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv', 'web']}},
+            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
             'logger': LiveLogger(lambda m: None),
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -604,24 +603,92 @@ class YTClipperProAI(App):
                 transcript_joined = transcript_joined[:18000]
             return title, duration, transcript_joined
 
+    def ydl_http_json(self, ydl_net, url, payload=None, headers=None):
+        req_headers = headers or {}
+        data_bytes = json.dumps(payload).encode('utf-8') if payload is not None else None
+        req = YdlRequest(url, data=data_bytes, headers=req_headers)
+        try:
+            raw = ydl_net.urlopen(req).read().decode('utf-8', errors='ignore')
+            return 200, json.loads(raw)
+        except Exception as e:
+            err_body = ''
+            status_code = 0
+            if hasattr(e, 'status'):
+                status_code = getattr(e, 'status', 0)
+            if hasattr(e, 'response') and e.response is not None:
+                status_code = getattr(e.response, 'status', status_code)
+                try:
+                    err_body = e.response.read().decode('utf-8', errors='ignore')
+                except Exception:
+                    err_body = ''
+            if err_body:
+                try:
+                    err_json = json.loads(err_body)
+                    msg = err_json.get('error', {}).get('message', err_body[:120])
+                    return status_code, {'_http_error': msg}
+                except Exception:
+                    return status_code, {'_http_error': err_body[:120]}
+            return status_code, {'_http_error': str(e)}
+
+    def discover_gemini_models(self, ydl_net, api_key):
+        list_url = f'https://generativelanguage.googleapis.com/v1beta/models?key={api_key}'
+        code, data = self.ydl_http_json(ydl_net, list_url)
+        if code != 200 or 'models' not in data:
+            return []
+        found = []
+        for m in data.get('models', []):
+            methods = m.get('supportedGenerationMethods', [])
+            name = m.get('name', '').replace('models/', '')
+            if 'generateContent' in methods and name:
+                found.append(name)
+        flash_first = [n for n in found if 'flash' in n.lower()]
+        others = [n for n in found if 'flash' not in n.lower()]
+        return flash_first + others
+
     def call_ai_provider(self, provider, model_id, api_key, prompt):
         ydl_net = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True})
         if provider == 'Google Gemini':
-            endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}'
+            candidates = []
+            if model_id != 'Auto-Detect Model Aktif':
+                candidates.append(model_id)
+            for fallback in ['gemini-2.5-flash', 'gemini-3-flash-preview', 'gemini-2.0-flash', 'gemini-flash-latest']:
+                if fallback not in candidates:
+                    candidates.append(fallback)
+
             payload = {
                 'contents': [{'parts': [{'text': prompt}]}],
                 'generationConfig': {'temperature': 0.4}
             }
-            req = YdlRequest(
-                endpoint,
-                data=json.dumps(payload).encode('utf-8'),
-                headers={'Content-Type': 'application/json'}
-            )
-            res_raw = ydl_net.urlopen(req).read().decode('utf-8', errors='ignore')
-            res_json = json.loads(res_raw)
-            if 'error' in res_json:
-                raise RuntimeError(res_json['error'].get('message', 'Gemini API Error'))
-            return res_json['candidates'][0]['content']['parts'][0]['text'].strip()
+            last_err = 'Model Gemini tidak ditemukan.'
+            for m_name in candidates:
+                for api_ver in ['v1beta', 'v1']:
+                    endpoint = f'https://generativelanguage.googleapis.com/{api_ver}/models/{m_name}:generateContent?key={api_key}'
+                    code, res_json = self.ydl_http_json(
+                        ydl_net,
+                        endpoint,
+                        payload=payload,
+                        headers={'Content-Type': 'application/json'}
+                    )
+                    if code == 200 and 'candidates' in res_json:
+                        return res_json['candidates'][0]['content']['parts'][0]['text'].strip(), m_name
+                    last_err = res_json.get('_http_error', f'HTTP {code}')
+                    if code in (400, 401, 403) and 'API key' in last_err:
+                        raise RuntimeError(last_err)
+
+            live_models = self.discover_gemini_models(ydl_net, api_key)
+            for m_name in live_models[:4]:
+                endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}'
+                code, res_json = self.ydl_http_json(
+                    ydl_net,
+                    endpoint,
+                    payload=payload,
+                    headers={'Content-Type': 'application/json'}
+                )
+                if code == 200 and 'candidates' in res_json:
+                    return res_json['candidates'][0]['content']['parts'][0]['text'].strip(), m_name
+                last_err = res_json.get('_http_error', f'HTTP {code}')
+
+            raise RuntimeError(last_err)
 
         endpoint_map = {
             'Groq (Super Cepat)': 'https://api.groq.com/openai/v1/chat/completions',
@@ -643,16 +710,10 @@ class YTClipperProAI(App):
             'Authorization': f'Bearer {api_key}',
             'User-Agent': 'YTClipperPro/2.0'
         }
-        req = YdlRequest(
-            endpoint,
-            data=json.dumps(payload).encode('utf-8'),
-            headers=headers
-        )
-        res_raw = ydl_net.urlopen(req).read().decode('utf-8', errors='ignore')
-        res_json = json.loads(res_raw)
-        if 'error' in res_json:
-            raise RuntimeError(res_json['error'].get('message', 'Provider API Error'))
-        return res_json['choices'][0]['message']['content'].strip()
+        code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
+        if code != 200 or 'choices' not in res_json:
+            raise RuntimeError(res_json.get('_http_error', f'HTTP {code}'))
+        return res_json['choices'][0]['message']['content'].strip(), model_id
 
     def run_ai_pipeline(self, url, api_key, provider, model_id):
         try:
@@ -669,7 +730,7 @@ class YTClipperProAI(App):
                 f'[{{"type": "VIRAL", "title": "Judul Singkat Menarik", "start": "MM:SS", "end": "MM:SS", "reason": "Alasan singkat 1 kalimat"}}]'
             )
 
-            raw_text = self.call_ai_provider(provider, model_id, api_key, prompt)
+            raw_text, used_model = self.call_ai_provider(provider, model_id, api_key, prompt)
             raw_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_text, flags=re.MULTILINE).strip()
             match = re.search(r'\[.*\]', raw_text, flags=re.DOTALL)
             if match:
@@ -678,7 +739,7 @@ class YTClipperProAI(App):
             if not isinstance(clips, list) or len(clips) == 0:
                 raise RuntimeError('AI tidak mengembalikan daftar klip yang valid.')
 
-            Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {model_id}'))
+            Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
         except Exception as e:
             err_msg = str(e)[:105]
             Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_msg}'))
@@ -871,46 +932,76 @@ class YTClipperProAI(App):
                 return
 
         temp_tag = f'_raw_{os.getpid()}_' if is_cutting else prefix
-        ydl_opts = {
-            'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).55s.%(ext)s'),
-            'noplaylist': True,
-            'socket_timeout': 25,
-            'retries': 3,
-            'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv', 'web']}},
-            'logger': LiveLogger(self.log_to_ui),
-            'noprogress': False,
-            'progress_hooks': [self.progress_hook],
-        }
-
         if fmt == 'm4a':
-            ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
+            fmt_str = 'bestaudio[ext=m4a]/bestaudio/best'
         elif fmt == '1080p':
-            ydl_opts['format'] = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[ext=mp4]/best'
-            ydl_opts['merge_output_format'] = 'mp4'
+            fmt_str = 'bestvideo[height<=1080][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio[ext=m4a]/best[height<=1080]/best'
         elif fmt == '480p':
-            ydl_opts['format'] = 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[ext=mp4]/best'
-            ydl_opts['merge_output_format'] = 'mp4'
+            fmt_str = 'bestvideo[height<=480][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio[ext=m4a]/best[height<=480]/best'
         else:
-            ydl_opts['format'] = 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best'
-            ydl_opts['merge_output_format'] = 'mp4'
+            fmt_str = 'bestvideo[height<=720][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio[ext=m4a]/best[height<=720]/best'
+
+        client_profiles = [
+            ['android', 'web'],
+            ['visionos', 'web_embedded', 'mweb'],
+            ['tv_embedded', 'mweb'],
+            None
+        ]
+
+        downloaded_file = None
+        last_error = None
+
+        for idx, clients in enumerate(client_profiles):
+            ydl_opts = {
+                'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).55s.%(ext)s'),
+                'noplaylist': True,
+                'socket_timeout': 25,
+                'retries': 2,
+                'format': fmt_str,
+                'logger': LiveLogger(self.log_to_ui),
+                'noprogress': False,
+                'progress_hooks': [self.progress_hook],
+            }
+            if fmt != 'm4a':
+                ydl_opts['merge_output_format'] = 'mp4'
+            if clients is not None:
+                ydl_opts['extractor_args'] = {'youtube': {'player_client': clients}}
+
+            try:
+                if idx > 0:
+                    self.log_to_ui(f'Mencoba jalur alternatif YouTube (#{idx + 1})...')
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    downloaded_file = ydl.prepare_filename(info)
+                    if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
+                        downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+                for f in os.listdir(base_dir):
+                    if f.endswith('.part') or f.endswith('.ytdl'):
+                        try:
+                            os.remove(os.path.join(base_dir, f))
+                        except Exception:
+                            pass
+
+        if last_error is not None:
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))[:105]
+            Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
+            return
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                downloaded_file = ydl.prepare_filename(info)
-                if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
-                    downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
-
             if is_cutting:
                 self.log_to_ui(f'Memotong klip lokal {start} - {end}...')
-                if not os.path.exists(downloaded_file):
+                if not downloaded_file or not os.path.exists(downloaded_file):
                     candidates = [os.path.join(base_dir, f) for f in os.listdir(base_dir) if f.startswith(temp_tag)]
                     if candidates:
                         downloaded_file = candidates[0]
 
                 clean_base = os.path.basename(downloaded_file).replace(temp_tag, prefix)
-                out_ext = '.m4a' if fmt == 'm4a' else '.mp4'
-                final_path = os.path.join(base_dir, os.path.splitext(clean_base)[0] + f'_{start.replace(":", "")}-{end.replace(":", "")}{out_ext}')
+                actual_ext = os.path.splitext(downloaded_file)[1] or ('.m4a' if fmt == 'm4a' else '.mp4')
+                final_path = os.path.join(base_dir, os.path.splitext(clean_base)[0] + f'_{start.replace(":", "")}-{end.replace(":", "")}{actual_ext}')
 
                 cmd = [
                     'ffmpeg', '-y',
@@ -918,18 +1009,12 @@ class YTClipperProAI(App):
                     '-to', str(e_sec),
                     '-i', downloaded_file,
                     '-c', 'copy',
+                    '-avoid_negative_ts', 'make_zero',
                     final_path
                 ]
                 proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 if proc.returncode != 0 or not os.path.exists(final_path):
-                    cmd_reencode = [
-                        'ffmpeg', '-y',
-                        '-ss', str(s_sec),
-                        '-to', str(e_sec),
-                        '-i', downloaded_file,
-                        final_path
-                    ]
-                    subprocess.run(cmd_reencode, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                    raise RuntimeError('Gagal memotong segmen media pada perangkat.')
 
                 if os.path.exists(downloaded_file):
                     try:
