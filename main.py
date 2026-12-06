@@ -558,10 +558,12 @@ class YTClipperProAI(App):
     def fetch_transcript_text(self, url):
         ydl_opts = {
             'skip_download': True,
+            'ignore_no_formats_error': True,
+            'check_formats': False,
             'writesubtitles': True,
             'writeautomaticsub': True,
             'subtitleslangs': ['id', 'en'],
-            'extractor_args': {'youtube': {'player_client': ['ios', 'web']}},
+            'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv', 'web']}},
             'logger': LiveLogger(lambda m: None),
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -853,23 +855,23 @@ class YTClipperProAI(App):
             'noplaylist': True,
             'socket_timeout': 25,
             'retries': 3,
-            'extractor_args': {'youtube': {'player_client': ['ios', 'web']}},
+            'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv', 'web']}},
             'logger': LiveLogger(self.log_to_ui),
             'noprogress': False,
             'progress_hooks': [self.progress_hook],
         }
 
         if fmt == 'm4a':
-            ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
+            ydl_opts['format'] = 'bestaudio/best'
             ydl_opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}]
         elif fmt == '1080p':
-            ydl_opts['format'] = 'bestvideo[height<=1080]+bestaudio/best[height<=1080]'
+            ydl_opts['format'] = 'bestvideo*[height<=1080]+bestaudio/best[height<=1080]/bestvideo*+bestaudio/best'
             ydl_opts['merge_output_format'] = 'mp4'
         elif fmt == '480p':
-            ydl_opts['format'] = 'bestvideo[height<=480]+bestaudio/best[height<=480]'
+            ydl_opts['format'] = 'bestvideo*[height<=480]+bestaudio/best[height<=480]/bestvideo*+bestaudio/best'
             ydl_opts['merge_output_format'] = 'mp4'
         else:
-            ydl_opts['format'] = 'bestvideo[height<=720]+bestaudio/best[height<=720]'
+            ydl_opts['format'] = 'bestvideo*[height<=720]+bestaudio/best[height<=720]/bestvideo*+bestaudio/best'
             ydl_opts['merge_output_format'] = 'mp4'
 
         if start and end:
