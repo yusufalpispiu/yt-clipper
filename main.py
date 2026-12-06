@@ -278,8 +278,8 @@ class YTClipperPro(App):
             values=(
                 'gemini-3.8-flash',
                 'gemini-3.0-pro',
-                'gemini-2.5-pro',
                 'gemini-2.5-flash',
+                'gemini-2.5-pro',
                 'Custom Model ID...',
             ),
             size_hint_y=None,
@@ -294,7 +294,7 @@ class YTClipperPro(App):
 
         self.custom_model_input = StyledInput(
             text=self.saved_cfg.get('custom_model_id', ''),
-            hint_text='Ketik ID model (contoh: gemini-3.8-pro)',
+            hint_text='Ketik ID model (contoh: gemini-2.5-flash)',
         )
         if self.model_spinner.text != 'Custom Model ID...':
             self.custom_model_input.height = 0
@@ -585,10 +585,8 @@ class YTClipperPro(App):
             ydl_opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}]
         else:
             target_res = {'1080p': 1080, '720p': 720, '480p': 480}.get(fmt, 1080)
-            ydl_opts['format'] = (
-                f'bestvideo[min(width,height)<={target_res}]+bestaudio/'
-                f'best[min(width,height)<={target_res}]/bestvideo+bestaudio/best'
-            )
+            # Sintaks standar yt-dlp + format_sort res: agar otomatis memilih FHD/HD tajam (baik vertikal Shorts maupun horizontal)
+            ydl_opts['format'] = 'bestvideo+bestaudio/best'
             ydl_opts['format_sort'] = [
                 f'res:{target_res}',
                 'vcodec:h264',
@@ -619,7 +617,57 @@ class YTClipperPro(App):
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:100]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
 
-    # ==================== OTAK AI (MENGGUNAKAN NETWORK ENGINE YT-DLP) ====================
+    # ==================== HELPER HTTP AMAN (ANTI 'str' object has no attribute 'write') ====================
+    def safe_http_fetch(self, ydl, url, payload_dict=None):
+        try:
+            if payload_dict is not None:
+                req = yt_dlp.networking.Request(
+                    url,
+                    data=json.dumps(payload_dict).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'},
+                )
+            else:
+                req = yt_dlp.networking.Request(url)
+
+            res = ydl.urlopen(req)
+            if isinstance(res, str):
+                return res
+            if isinstance(res, bytes):
+                return res.decode('utf-8', errors='replace')
+            raw = res.read()
+            return raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
+        except Exception as e1:
+            if hasattr(e1, 'response') and e1.response is not None:
+                try:
+                    err_body = e1.response.read()
+                    if isinstance(err_body, bytes):
+                        err_body = err_body.decode('utf-8', errors='replace')
+                    return err_body
+                except Exception:
+                    pass
+
+            import ssl
+            import urllib.error
+            import urllib.request
+
+            ctx = ssl._create_unverified_context()
+            if payload_dict is not None:
+                u_req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload_dict).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+            else:
+                u_req = urllib.request.Request(url, method='GET')
+
+            try:
+                with urllib.request.urlopen(u_req, context=ctx, timeout=30) as resp:
+                    return resp.read().decode('utf-8', errors='replace')
+            except urllib.error.HTTPError as he:
+                return he.read().decode('utf-8', errors='replace')
+
+    # ==================== OTAK AI (ZERO-DOWNLOAD TRANSCRIPT ANALYZER) ====================
     def start_ai_analysis(self, instance):
         url = self.url_input.text.strip()
         api_key = self.api_input.text.strip()
@@ -667,7 +715,7 @@ class YTClipperPro(App):
                     return
 
                 sub_url = next((s['url'] for s in sub_list if s.get('ext') == 'json3'), sub_list[0]['url'])
-                sub_raw = ydl.urlopen(sub_url).read().decode('utf-8')
+                sub_raw = self.safe_http_fetch(ydl, sub_url)
                 sub_data = json.loads(sub_raw)
 
                 baris = []
@@ -715,16 +763,11 @@ class YTClipperPro(App):
                     'generationConfig': {'temperature': 0.4},
                 }
 
-                req = yt_dlp.networking.Request(
-                    endpoint,
-                    data=json.dumps(payload).encode('utf-8'),
-                    headers={'Content-Type': 'application/json'},
-                )
-                resp_raw = ydl.urlopen(req).read().decode('utf-8')
+                resp_raw = self.safe_http_fetch(ydl, endpoint, payload)
                 res_json = json.loads(resp_raw)
 
             if 'error' in res_json:
-                err_msg = res_json['error'].get('message', 'API Error')[:75]
+                err_msg = res_json['error'].get('message', 'API Error')[:85]
                 Clock.schedule_once(lambda dt: self.finish_ui(f'API Error: {err_msg}', True, 0))
                 return
 
@@ -741,7 +784,7 @@ class YTClipperPro(App):
                 )
             )
         except Exception as e:
-            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:85]
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:95]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal Analisis AI: {err_clean}', True, 0))
 
     def render_ai_cards(self, url, clips):
