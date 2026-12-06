@@ -9,14 +9,17 @@ import time
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
+from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
 from kivy.graphics import Color, RoundedRectangle
 from kivy.metrics import dp
 from kivy.storage.jsonstore import JsonStore
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.filechooser import FileChooserIconView
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
+from kivy.uix.modalview import ModalView
 from kivy.uix.progressbar import ProgressBar
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
@@ -115,12 +118,30 @@ class YTClipperProAI(App):
     def build(self):
         self.current_mode = 'manual'
         self.selected_format = '720p'
+        self.selected_ratio = 'asli'
+        self.selected_sub_style = 'none'
+        self.selected_wm_mode = 'none'
+        self.selected_wm_pos = 'top_right'
+        self.wm_logo_path = ''
+        self._ffmpeg_ass_supported = None
         self.is_busy = False
         self.format_buttons = {}
+        self.ratio_buttons = {}
+        self.wm_mode_buttons = {}
+        self.wm_pos_buttons = {}
 
         data_dir = self.user_data_dir if hasattr(self, 'user_data_dir') else '.'
         os.makedirs(data_dir, exist_ok=True)
         self.store = JsonStore(os.path.join(data_dir, 'ytclipper_settings.json'))
+
+        if self.store.exists('watermark'):
+            wm_data = self.store.get('watermark')
+            self.selected_wm_mode = wm_data.get('mode', 'none')
+            self.selected_wm_pos = wm_data.get('pos', 'top_right')
+            self.wm_logo_path = wm_data.get('logo_path', '')
+            saved_wm_text = wm_data.get('text', '')
+        else:
+            saved_wm_text = ''
 
         self.request_android_permissions()
 
@@ -361,6 +382,162 @@ class YTClipperProAI(App):
         card_fmt.add_widget(fmt_grid)
         self.main_box.add_widget(card_fmt)
 
+        # --- CARD: ASPEK RASIO VIDEO ---
+        card_ratio = ModernCard()
+        card_ratio.add_widget(self.make_lbl('[b]ASPEK RASIO VIDEO[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        ratio_grid = GridLayout(cols=2, spacing=dp(10), size_hint_y=None, height=dp(88))
+        ratio_options = [
+            ('asli', 'Asli (Original)'),
+            ('9:16_blur', '9:16 • Shorts Blur'),
+            ('9:16_crop', '9:16 • Shorts Full'),
+            ('16:9', '16:9 • Lanskap YT'),
+        ]
+        for r_key, r_txt in ratio_options:
+            r_btn = RoundedButton(
+                text=r_txt,
+                font_size='12sp',
+                bold=True,
+                btn_color=(0.88, 0.16, 0.22, 1) if r_key == self.selected_ratio else (0.17, 0.18, 0.23, 1),
+                radius=11
+            )
+            r_btn.bind(on_press=lambda inst, k=r_key: self.select_ratio(k))
+            self.ratio_buttons[r_key] = r_btn
+            ratio_grid.add_widget(r_btn)
+        card_ratio.add_widget(ratio_grid)
+        self.main_box.add_widget(card_ratio)
+
+        # --- CARD: SUBTITLE OTOMATIS ---
+        card_sub = ModernCard()
+        sub_header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+        sub_header.add_widget(self.make_lbl('[b]SUBTITLE OTOMATIS (BURN-IN)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        self.sub_badge_lbl = Label(
+            text='OFF',
+            font_size='10.5sp',
+            bold=True,
+            color=(0.55, 0.58, 0.65, 1),
+            halign='right',
+            valign='middle'
+        )
+        self.sub_badge_lbl.bind(size=self.sub_badge_lbl.setter('text_size'))
+        sub_header.add_widget(self.sub_badge_lbl)
+        card_sub.add_widget(sub_header)
+
+        self.sub_style_map = {
+            'Tanpa Subtitle (Cepat)': 'none',
+            'Viral Pop (Kuning Tebal)': 'viral_yellow',
+            'Clean Minimal (Putih Elegan)': 'clean_white',
+            'Box Gelap (Ala Netflix)': 'box_dark',
+            'Neon Cyber (Cyan Ungu)': 'neon_cyber',
+        }
+        self.sub_style_spinner = Spinner(
+            text='Tanpa Subtitle (Cepat)',
+            values=tuple(self.sub_style_map.keys()),
+            size_hint_y=None,
+            height=dp(44),
+            background_normal='',
+            background_color=(0.16, 0.16, 0.22, 1),
+            color=(0.95, 0.95, 0.98, 1),
+            font_size='12.5sp',
+            bold=True
+        )
+        self.sub_style_spinner.bind(text=self.on_sub_style_selected)
+        card_sub.add_widget(self.sub_style_spinner)
+
+        self.sub_preview_lbl = Label(
+            text='Pratinjau: Subtitle nonaktif (proses cepat tanpa render ulang).',
+            font_size='11sp',
+            color=(0.55, 0.58, 0.65, 1),
+            size_hint_y=None,
+            height=dp(22),
+            halign='center',
+            valign='middle'
+        )
+        self.sub_preview_lbl.bind(size=self.sub_preview_lbl.setter('text_size'))
+        card_sub.add_widget(self.sub_preview_lbl)
+        self.main_box.add_widget(card_sub)
+
+        # --- CARD: WATERMARK CUSTOM (TULISAN / LOGO) ---
+        card_wm = ModernCard()
+        wm_header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+        wm_header.add_widget(self.make_lbl('[b]WATERMARK CUSTOM (TULISAN / LOGO)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        self.wm_badge_lbl = Label(
+            text='OFF',
+            font_size='10.5sp',
+            bold=True,
+            color=(0.55, 0.58, 0.65, 1),
+            halign='right',
+            valign='middle'
+        )
+        self.wm_badge_lbl.bind(size=self.wm_badge_lbl.setter('text_size'))
+        wm_header.add_widget(self.wm_badge_lbl)
+        card_wm.add_widget(wm_header)
+
+        wm_mode_grid = GridLayout(cols=3, spacing=dp(8), size_hint_y=None, height=dp(40))
+        for m_key, m_txt in [('none', 'Nonaktif'), ('text', 'Teks Custom'), ('logo', 'Logo Gambar')]:
+            m_btn = RoundedButton(
+                text=m_txt,
+                font_size='11.5sp',
+                bold=True,
+                btn_color=(0.88, 0.16, 0.22, 1) if m_key == self.selected_wm_mode else (0.17, 0.18, 0.23, 1),
+                radius=10
+            )
+            m_btn.bind(on_press=lambda inst, k=m_key: self.select_wm_mode(k))
+            self.wm_mode_buttons[m_key] = m_btn
+            wm_mode_grid.add_widget(m_btn)
+        card_wm.add_widget(wm_mode_grid)
+
+        self.wm_detail_box = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None)
+        self.wm_detail_box.bind(minimum_height=self.wm_detail_box.setter('height'))
+
+        self.wm_text_input = StyledInput(text=saved_wm_text, hint_text='Ketik watermark (misal: @NamaChannel)')
+        self.wm_text_input.bind(text=lambda inst, val: self.save_wm_settings())
+
+        self.wm_logo_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(44))
+        logo_init_txt = f'Logo: {os.path.basename(self.wm_logo_path)}' if self.wm_logo_path else 'Belum ada file logo dipilih'
+        self.wm_logo_lbl = Label(
+            text=logo_init_txt,
+            font_size='11.5sp',
+            color=(0.78, 0.80, 0.86, 1),
+            halign='left',
+            valign='middle'
+        )
+        self.wm_logo_lbl.bind(size=self.wm_logo_lbl.setter('text_size'))
+        btn_pick_logo = RoundedButton(
+            text='PILIH LOGO',
+            font_size='11.5sp',
+            bold=True,
+            btn_color=(0.22, 0.24, 0.32, 1),
+            radius=10,
+            size_hint_x=None,
+            width=dp(102)
+        )
+        btn_pick_logo.bind(on_press=self.open_logo_picker)
+        self.wm_logo_row.add_widget(self.wm_logo_lbl)
+        self.wm_logo_row.add_widget(btn_pick_logo)
+
+        self.wm_pos_grid = GridLayout(cols=4, spacing=dp(6), size_hint_y=None, height=dp(36))
+        pos_opts = [
+            ('top_left', 'Atas Kiri'),
+            ('top_right', 'Atas Kanan'),
+            ('bottom_left', 'Bawah Kiri'),
+            ('center', 'Tengah'),
+        ]
+        for p_key, p_txt in pos_opts:
+            p_btn = RoundedButton(
+                text=p_txt,
+                font_size='10.5sp',
+                bold=True,
+                btn_color=(0.54, 0.22, 0.96, 1) if p_key == self.selected_wm_pos else (0.16, 0.16, 0.22, 1),
+                radius=9
+            )
+            p_btn.bind(on_press=lambda inst, k=p_key: self.select_wm_pos(k))
+            self.wm_pos_buttons[p_key] = p_btn
+            self.wm_pos_grid.add_widget(p_btn)
+
+        card_wm.add_widget(self.wm_detail_box)
+        self.refresh_wm_ui()
+        self.main_box.add_widget(card_wm)
+
         # --- TOMBOL UTAMA ---
         self.dl_btn = RoundedButton(
             text='MULAI UNDUH SEKARANG',
@@ -502,6 +679,126 @@ class YTClipperProAI(App):
         self.selected_format = key
         for k, btn in self.format_buttons.items():
             btn.set_color((0.88, 0.16, 0.22, 1) if k == key else (0.17, 0.18, 0.23, 1))
+
+    def select_ratio(self, key):
+        self.selected_ratio = key
+        for k, btn in self.ratio_buttons.items():
+            btn.set_color((0.88, 0.16, 0.22, 1) if k == key else (0.17, 0.18, 0.23, 1))
+
+    def select_wm_mode(self, mode):
+        self.selected_wm_mode = mode
+        for k, btn in self.wm_mode_buttons.items():
+            btn.set_color((0.88, 0.16, 0.22, 1) if k == mode else (0.17, 0.18, 0.23, 1))
+        self.refresh_wm_ui()
+        self.save_wm_settings()
+
+    def select_wm_pos(self, pos_key):
+        self.selected_wm_pos = pos_key
+        for k, btn in self.wm_pos_buttons.items():
+            btn.set_color((0.54, 0.22, 0.96, 1) if k == pos_key else (0.16, 0.16, 0.22, 1))
+        self.save_wm_settings()
+
+    def refresh_wm_ui(self):
+        self.wm_detail_box.clear_widgets()
+        if self.selected_wm_mode == 'none':
+            self.wm_badge_lbl.text = 'OFF'
+            self.wm_badge_lbl.color = (0.55, 0.58, 0.65, 1)
+        elif self.selected_wm_mode == 'text':
+            self.wm_badge_lbl.text = 'TEKS AKTIF'
+            self.wm_badge_lbl.color = (0.25, 0.92, 0.55, 1)
+            self.wm_detail_box.add_widget(self.wm_text_input)
+            self.wm_detail_box.add_widget(self.wm_pos_grid)
+        elif self.selected_wm_mode == 'logo':
+            self.wm_badge_lbl.text = 'LOGO AKTIF'
+            self.wm_badge_lbl.color = (0.40, 0.85, 1.0, 1)
+            self.wm_detail_box.add_widget(self.wm_logo_row)
+            self.wm_detail_box.add_widget(self.wm_pos_grid)
+
+    def save_wm_settings(self):
+        try:
+            self.store.put(
+                'watermark',
+                mode=self.selected_wm_mode,
+                pos=self.selected_wm_pos,
+                text=self.wm_text_input.text.strip(),
+                logo_path=self.wm_logo_path
+            )
+        except Exception:
+            pass
+
+    def open_logo_picker(self, instance):
+        modal = ModalView(size_hint=(0.94, 0.82), background_color=(0, 0, 0, 0.85))
+        box = BoxLayout(orientation='vertical', padding=dp(12), spacing=dp(8))
+        with box.canvas.before:
+            Color(0.11, 0.11, 0.15, 1)
+            bg_r = RoundedRectangle(pos=box.pos, size=box.size, radius=[dp(14)])
+        box.bind(pos=lambda inst, val: setattr(bg_r, 'pos', val))
+        box.bind(size=lambda inst, val: setattr(bg_r, 'size', val))
+
+        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(34))
+        hdr.add_widget(self.make_lbl('[b]PILIH GAMBAR LOGO (PNG / JPG)[/b]', 11.5, (0.95, 0.95, 0.98, 1), 30, True))
+        btn_close = RoundedButton(text='TUTUP', font_size='11sp', bold=True, btn_color=(0.35, 0.18, 0.22, 1), radius=8, size_hint_x=None, width=dp(72))
+        btn_close.bind(on_press=lambda inst: modal.dismiss())
+        hdr.add_widget(btn_close)
+        box.add_widget(hdr)
+
+        start_dir = '/storage/emulated/0' if platform == 'android' and os.path.exists('/storage/emulated/0') else os.path.expanduser('~')
+        fc = FileChooserIconView(path=start_dir, filters=['*.png', '*.jpg', '*.jpeg', '*.webp', '*.PNG', '*.JPG', '*.JPEG'])
+
+        quick_row = GridLayout(cols=3, spacing=dp(6), size_hint_y=None, height=dp(34))
+        for q_name, sub_p in [('Download', 'Download'), ('Pictures', 'Pictures'), ('DCIM', 'DCIM')]:
+            full_q = os.path.join(start_dir, sub_p)
+            q_btn = RoundedButton(text=q_name, font_size='11sp', bold=True, btn_color=(0.20, 0.20, 0.28, 1), radius=8)
+            q_btn.bind(on_press=lambda inst, p=full_q: setattr(fc, 'path', p) if os.path.exists(p) else None)
+            quick_row.add_widget(q_btn)
+        box.add_widget(quick_row)
+        box.add_widget(fc)
+
+        btn_pick = RoundedButton(text='GUNAKAN GAMBAR TERPILIH', font_size='12sp', bold=True, btn_color=(0.04, 0.62, 0.42, 1), radius=10, size_hint_y=None, height=dp(44))
+
+        def _confirm_logo(inst):
+            if fc.selection:
+                chosen = fc.selection[0]
+                if os.path.isfile(chosen):
+                    self.wm_logo_path = chosen
+                    self.wm_logo_lbl.text = f'Logo: {os.path.basename(chosen)}'
+                    self.save_wm_settings()
+                    modal.dismiss()
+                    self.update_status(f'Logo dipilih: {os.path.basename(chosen)}', False, is_success=True)
+
+        btn_pick.bind(on_press=_confirm_logo)
+        box.add_widget(btn_pick)
+        modal.add_widget(box)
+        modal.open()
+
+    def on_sub_style_selected(self, spinner, text):
+        style_key = self.sub_style_map.get(text, 'none')
+        self.selected_sub_style = style_key
+        if style_key == 'none':
+            self.sub_badge_lbl.text = 'OFF'
+            self.sub_badge_lbl.color = (0.55, 0.58, 0.65, 1)
+            self.sub_preview_lbl.text = 'Pratinjau: Subtitle nonaktif (proses cepat tanpa render ulang).'
+            self.sub_preview_lbl.color = (0.55, 0.58, 0.65, 1)
+        elif style_key == 'viral_yellow':
+            self.sub_badge_lbl.text = 'AKTIF'
+            self.sub_badge_lbl.color = (1.0, 0.88, 0.15, 1)
+            self.sub_preview_lbl.text = 'CONTOH GAYA VIRAL POP KUNING TEBAL'
+            self.sub_preview_lbl.color = (1.0, 0.88, 0.15, 1)
+        elif style_key == 'clean_white':
+            self.sub_badge_lbl.text = 'AKTIF'
+            self.sub_badge_lbl.color = (0.95, 0.96, 0.99, 1)
+            self.sub_preview_lbl.text = 'Contoh Gaya Clean Minimal Putih Elegan'
+            self.sub_preview_lbl.color = (0.95, 0.96, 0.99, 1)
+        elif style_key == 'box_dark':
+            self.sub_badge_lbl.text = 'AKTIF'
+            self.sub_badge_lbl.color = (0.40, 0.85, 1.0, 1)
+            self.sub_preview_lbl.text = '[ Contoh Gaya Box Gelap Ala Netflix ]'
+            self.sub_preview_lbl.color = (0.85, 0.90, 0.98, 1)
+        elif style_key == 'neon_cyber':
+            self.sub_badge_lbl.text = 'AKTIF'
+            self.sub_badge_lbl.color = (0.36, 0.92, 0.95, 1)
+            self.sub_preview_lbl.text = 'CONTOH GAYA NEON CYBER CYAN UNGU'
+            self.sub_preview_lbl.color = (0.36, 0.92, 0.95, 1)
 
     def sec_to_mmss(self, seconds):
         sec = max(0, int(float(seconds)))
@@ -933,18 +1230,391 @@ class YTClipperProAI(App):
         self.progress_bar.value = 10
         self.update_status('Menghubungkan ke server YouTube...', False, is_live=True)
 
+        wm_cfg = (
+            self.selected_wm_mode,
+            self.selected_wm_pos,
+            self.wm_text_input.text.strip(),
+            self.wm_logo_path
+        )
         threading.Thread(
             target=self.run_ytdlp,
-            args=(url, start, end, s_sec, e_sec, is_cutting, self.selected_format, prefix),
+            args=(url, start, end, s_sec, e_sec, is_cutting, self.selected_format, self.selected_ratio, self.selected_sub_style, wm_cfg, prefix),
             daemon=True
         ).start()
 
-    def run_ytdlp(self, url, start, end, s_sec, e_sec, is_cutting, fmt, prefix):
+    def ffmpeg_has_ass(self):
+        if self._ffmpeg_ass_supported is not None:
+            return self._ffmpeg_ass_supported
+        try:
+            proc = subprocess.run(['ffmpeg', '-hide_banner', '-filters'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out = (proc.stdout + proc.stderr).decode('utf-8', errors='ignore')
+            self._ffmpeg_ass_supported = (' ass ' in out) or (' subtitles ' in out)
+        except Exception:
+            self._ffmpeg_ass_supported = False
+        return self._ffmpeg_ass_supported
+
+    def fetch_timed_subtitles(self, url, offset_sec=0, end_sec=None):
+        ydl_opts = {
+            'skip_download': True,
+            'ignore_no_formats_error': True,
+            'check_formats': False,
+            'writesubtitles': True,
+            'writeautomaticsub': True,
+            'subtitleslangs': ['id', 'en'],
+            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+            'logger': LiveLogger(lambda m: None),
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            subs = info.get('subtitles') or {}
+            auto_subs = info.get('automatic_captions') or {}
+            chosen_tracks = None
+            for lang in ['id', 'en']:
+                if lang in subs and subs[lang]:
+                    chosen_tracks = subs[lang]
+                    break
+                if lang in auto_subs and auto_subs[lang]:
+                    chosen_tracks = auto_subs[lang]
+                    break
+            if not chosen_tracks:
+                for tracks in list(subs.values()) + list(auto_subs.values()):
+                    if tracks:
+                        chosen_tracks = tracks
+                        break
+            if not chosen_tracks:
+                return []
+
+            json3_url = None
+            for tr in chosen_tracks:
+                if tr.get('ext') == 'json3':
+                    json3_url = tr.get('url')
+                    break
+            if not json3_url:
+                return []
+
+            raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
+            parsed = json.loads(raw_data)
+            events = parsed.get('events', [])
+
+            raw_cues = []
+            for idx, ev in enumerate(events):
+                segs = ev.get('segs', [])
+                txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ')
+                txt = re.sub(r'\s+', ' ', txt).strip()
+                if not txt:
+                    continue
+                st = float(ev.get('tStartMs', 0)) / 1000.0
+                dur = float(ev.get('dDurationMs', 2000)) / 1000.0
+                en = st + max(0.4, dur)
+                if idx + 1 < len(events):
+                    nxt_st = float(events[idx + 1].get('tStartMs', 0)) / 1000.0
+                    if nxt_st > st and en > nxt_st:
+                        en = nxt_st
+                raw_cues.append((st, en, txt))
+
+            final_cues = []
+            for st, en, txt in raw_cues:
+                if end_sec is not None:
+                    if en <= offset_sec or st >= end_sec:
+                        continue
+                    st = max(0.0, st - offset_sec)
+                    en = min(float(end_sec - offset_sec), en - offset_sec)
+                if en - st < 0.25:
+                    continue
+
+                words = txt.split(' ')
+                if len(words) > 6:
+                    chunks = [' '.join(words[i:i + 5]) for i in range(0, len(words), 5)]
+                    step = (en - st) / len(chunks)
+                    for c_i, ch in enumerate(chunks):
+                        c_st = st + c_i * step
+                        c_en = st + (c_i + 1) * step
+                        final_cues.append((round(c_st, 2), round(c_en, 2), ch))
+                else:
+                    final_cues.append((round(st, 2), round(en, 2), txt))
+
+            return final_cues
+
+    def fmt_srt_time(self, sec):
+        ms = int(round((sec - int(sec)) * 1000))
+        total = int(sec)
+        s = total % 60
+        m = (total // 60) % 60
+        h = total // 3600
+        return f'{h:02d}:{m:02d}:{s:02d},{ms:03d}'
+
+    def fmt_ass_time(self, sec):
+        cs = int(round((sec - int(sec)) * 100))
+        total = int(sec)
+        s = total % 60
+        m = (total // 60) % 60
+        h = total // 3600
+        return f'{h:d}:{m:02d}:{s:02d}.{cs:02d}'
+
+    def write_srt_file(self, cues, srt_path):
+        lines = []
+        for idx, (st, en, txt) in enumerate(cues, start=1):
+            lines.append(f'{idx}\n{self.fmt_srt_time(st)} --> {self.fmt_srt_time(en)}\n{txt}\n')
+        with open(srt_path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines))
+
+    def write_ass_file(self, cues, ass_path, style_key, width, height):
+        fsize = max(28, int(min(width, height) * 0.058))
+        margin_v = int(height * 0.16)
+        styles = {
+            'viral_yellow': ('&H0000E6FF', '&H00000000', '&H80000000', -1, 1, 4, 2, True),
+            'clean_white': ('&H00FFFFFF', '&H00101015', '&H80000000', 0, 1, 3, 1, False),
+            'box_dark': ('&H00FFFFFF', '&H00000000', '&H38121218', -1, 3, 10, 0, False),
+            'neon_cyber': ('&H00F2E15C', '&H00FF3D8B', '&H802A0845', -1, 1, 4, 2, True),
+        }
+        prim, outl, back, bold_flag, border_style, out_w, shad_w, upper = styles.get(style_key, styles['clean_white'])
+
+        header = (
+            '[Script Info]\n'
+            'ScriptType: v4.00+\n'
+            f'PlayResX: {width}\n'
+            f'PlayResY: {height}\n'
+            'WrapStyle: 0\n\n'
+            '[V4+ Styles]\n'
+            'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, '
+            'Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, '
+            'Alignment, MarginL, MarginR, MarginV, Encoding\n'
+            f'Style: Default,Arial,{fsize},{prim},&H000000FF,{outl},{back},{bold_flag},0,0,0,100,100,0,0,'
+            f'{border_style},{out_w},{shad_w},2,45,45,{margin_v},1\n\n'
+            '[Events]\n'
+            'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+        )
+        events_lines = []
+        for st, en, txt in cues:
+            disp = txt.upper() if upper else txt
+            disp = disp.replace('\\', '').replace('{', '(').replace('}', ')')
+            events_lines.append(f'Dialogue: 0,{self.fmt_ass_time(st)},{self.fmt_ass_time(en)},Default,,0,0,0,,{disp}')
+        with open(ass_path, 'w', encoding='utf-8') as f:
+            f.write(header + '\n'.join(events_lines) + '\n')
+
+    def render_subtitle_pngs(self, cues, style_key, width, height, temp_dir, temp_tag):
+        done_evt = threading.Event()
+        rendered = []
+
+        style_cfg = {
+            'viral_yellow': ((1.0, 0.90, 0.05, 1.0), (0.0, 0.0, 0.0, 1.0), True),
+            'clean_white': ((1.0, 1.0, 1.0, 1.0), (0.06, 0.06, 0.08, 1.0), False),
+            'box_dark': ((1.0, 1.0, 1.0, 1.0), (0.0, 0.0, 0.0, 0.9), False),
+            'neon_cyber': ((0.36, 0.92, 0.96, 1.0), (0.55, 0.24, 1.0, 1.0), True),
+        }
+        fg_col, out_col, upper = style_cfg.get(style_key, style_cfg['clean_white'])
+        fsize = max(24, int(min(width, height) * 0.052))
+        max_w = int(width * 0.84)
+
+        def _render_on_main(dt):
+            try:
+                for idx, (st, en, txt) in enumerate(cues):
+                    disp = txt.upper() if upper else txt
+                    png_path = os.path.join(temp_dir, f'{temp_tag}sub_{idx}.png')
+                    lbl = CoreLabel(
+                        text=disp,
+                        font_size=fsize,
+                        bold=True,
+                        color=fg_col,
+                        outline_width=3,
+                        outline_color=out_col,
+                        halign='center',
+                        text_size=(max_w, None)
+                    )
+                    lbl.refresh()
+                    if lbl.texture:
+                        lbl.texture.save(png_path, flipped=False)
+                        pw, ph = lbl.texture.size
+                        rendered.append((st, en, png_path, pw, ph))
+            except Exception:
+                pass
+            finally:
+                done_evt.set()
+
+        Clock.schedule_once(_render_on_main)
+        done_evt.wait(timeout=20.0)
+        return rendered
+
+    def render_watermark_png(self, wm_text, width, height, temp_dir, temp_tag):
+        done_evt = threading.Event()
+        result = []
+        fsize = max(18, int(min(width, height) * 0.036))
+
+        def _render_wm(dt):
+            try:
+                png_path = os.path.join(temp_dir, f'{temp_tag}wm_text.png')
+                lbl = CoreLabel(
+                    text=wm_text,
+                    font_size=fsize,
+                    bold=True,
+                    color=(1.0, 1.0, 1.0, 0.85),
+                    outline_width=2,
+                    outline_color=(0.0, 0.0, 0.0, 0.85)
+                )
+                lbl.refresh()
+                if lbl.texture:
+                    lbl.texture.save(png_path, flipped=False)
+                    result.append(png_path)
+            except Exception:
+                pass
+            finally:
+                done_evt.set()
+
+        Clock.schedule_once(_render_wm)
+        done_evt.wait(timeout=10.0)
+        return result[0] if result else None
+
+    def get_wm_overlay_expr(self, wm_pos):
+        pos_map = {
+            'top_left': 'x=24:y=24',
+            'top_right': 'x=W-w-24:y=24',
+            'bottom_left': 'x=24:y=H-h-24',
+            'center': 'x=(W-w)/2:y=(H-h)/2',
+        }
+        return pos_map.get(wm_pos, 'x=W-w-24:y=24')
+
+    def append_watermark_filter(self, in_args, fc_parts, last_v, wm_cfg, out_w, out_h, temp_dir, temp_tag):
+        wm_mode, wm_pos, wm_text, wm_logo_path = wm_cfg
+        overlay_xy = self.get_wm_overlay_expr(wm_pos)
+        next_idx = sum(1 for a in in_args if a == '-i')
+
+        if wm_mode == 'text' and wm_text:
+            wm_png = self.render_watermark_png(wm_text, out_w, out_h, temp_dir, temp_tag)
+            if wm_png and os.path.exists(wm_png):
+                in_args.extend(['-i', wm_png])
+                fc_parts.append(f'[{last_v}][{next_idx}:v]overlay={overlay_xy}[vwm]')
+                return 'vwm'
+        elif wm_mode == 'logo' and wm_logo_path and os.path.isfile(wm_logo_path):
+            in_args.extend(['-i', wm_logo_path])
+            target_logo_w = max(56, (int(out_w * 0.20) // 2) * 2)
+            fc_parts.append(f'[{next_idx}:v]scale={target_logo_w}:-2[wmlogo]')
+            fc_parts.append(f'[{last_v}][wmlogo]overlay={overlay_xy}[vwm]')
+            return 'vwm'
+        return last_v
+
+    def get_target_dimensions(self, fmt, ratio, src_w, src_h):
+        base_short = 1080 if fmt == '1080p' else (480 if fmt == '480p' else 720)
+        if ratio in ('9:16_blur', '9:16_crop'):
+            w = base_short
+            h = 1920 if base_short == 1080 else (854 if base_short == 480 else 1280)
+            return w, h
+        if ratio == '16:9':
+            h = base_short
+            w = 1920 if base_short == 1080 else (854 if base_short == 480 else 1280)
+            return w, h
+        w = src_w if (src_w and src_w % 2 == 0) else (src_w - 1 if src_w else 1280)
+        h = src_h if (src_h and src_h % 2 == 0) else (src_h - 1 if src_h else 720)
+        return max(320, w), max(320, h)
+
+    def process_video_with_effects(self, downloaded_file, final_path, fmt, ratio, sub_style, cues, wm_cfg, is_cutting, s_sec, e_sec, src_w, src_h, temp_dir, temp_tag):
+        out_w, out_h = self.get_target_dimensions(fmt, ratio, src_w, src_h)
+        trim_args = ['-ss', str(s_sec), '-to', str(e_sec)] if is_cutting else []
+
+        if ratio == '9:16_blur':
+            base_chain = (
+                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=12:2[bg];'
+                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg];'
+                f'[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1'
+            )
+        elif ratio == '9:16_crop':
+            base_chain = f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1'
+        elif ratio == '16:9':
+            base_chain = (
+                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=12:2[bg];'
+                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg];'
+                f'[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1'
+            )
+        else:
+            base_chain = '[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1'
+
+        has_cues = (sub_style != 'none') and bool(cues)
+
+        if has_cues and self.ffmpeg_has_ass():
+            ass_path = os.path.join(temp_dir, f'{temp_tag}burn.ass')
+            self.write_ass_file(cues, ass_path, sub_style, out_w, out_h)
+            esc_ass = ass_path.replace('\\', '/').replace(':', '\\:')
+            in_args = [*trim_args, '-i', downloaded_file]
+            fc_parts = [f"{base_chain},ass='{esc_ass}'[vsub]"]
+            final_v = self.append_watermark_filter(in_args, fc_parts, 'vsub', wm_cfg, out_w, out_h, temp_dir, temp_tag)
+            ok = self.run_ffmpeg_encode(
+                in_args,
+                ['-filter_complex', ';'.join(fc_parts)],
+                ['-map', f'[{final_v}]', '-map', '0:a?'],
+                final_path
+            )
+            if ok:
+                return f'{out_w}x{out_h} MP4'
+
+        if has_cues:
+            png_cues = self.render_subtitle_pngs(cues[:90], sub_style, out_w, out_h, temp_dir, temp_tag)
+            if png_cues:
+                in_args = [*trim_args, '-i', downloaded_file]
+                fc_parts = [f'{base_chain}[v0]']
+                last_v = 'v0'
+                y_pos = int(out_h * 0.78)
+                for idx, (st, en, png_p, pw, ph) in enumerate(png_cues):
+                    in_args.extend(['-i', png_p])
+                    inp_idx = idx + 1
+                    nxt_v = f'v{inp_idx}'
+                    if sub_style == 'box_dark':
+                        bx_v = f'bx{inp_idx}'
+                        fc_parts.append(
+                            f"[{last_v}]drawbox=x=(iw-{pw})/2-16:y={y_pos}-{ph}//2-10:w={pw}+32:h={ph}+20:"
+                            f"color=black@0.75:t=fill:enable='between(t,{st},{en})'[{bx_v}]"
+                        )
+                        last_v = bx_v
+                    fc_parts.append(
+                        f"[{last_v}][{inp_idx}:v]overlay=x=(W-w)/2:y={y_pos}-h/2:enable='between(t,{st},{en})'[{nxt_v}]"
+                    )
+                    last_v = nxt_v
+
+                final_v = self.append_watermark_filter(in_args, fc_parts, last_v, wm_cfg, out_w, out_h, temp_dir, temp_tag)
+                ok = self.run_ffmpeg_encode(
+                    in_args,
+                    ['-filter_complex', ';'.join(fc_parts)],
+                    ['-map', f'[{final_v}]', '-map', '0:a?'],
+                    final_path
+                )
+                if ok:
+                    return f'{out_w}x{out_h} MP4'
+
+        in_args = [*trim_args, '-i', downloaded_file]
+        fc_parts = [f'{base_chain}[vbase]']
+        final_v = self.append_watermark_filter(in_args, fc_parts, 'vbase', wm_cfg, out_w, out_h, temp_dir, temp_tag)
+        ok = self.run_ffmpeg_encode(
+            in_args,
+            ['-filter_complex', ';'.join(fc_parts)],
+            ['-map', f'[{final_v}]', '-map', '0:a?'],
+            final_path
+        )
+        if not ok:
+            raise RuntimeError('Gagal merender rasio/subtitle/watermark pada perangkat.')
+        return f'{out_w}x{out_h} MP4'
+
+    def run_ytdlp(self, url, start, end, s_sec, e_sec, is_cutting, fmt, ratio, sub_style, wm_cfg, prefix):
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
 
+        wm_mode, wm_pos, wm_text, wm_logo_path = wm_cfg
+        has_wm = (wm_mode == 'text' and bool(wm_text)) or (wm_mode == 'logo' and bool(wm_logo_path) and os.path.isfile(wm_logo_path))
+
         temp_tag = f'_tmp_{int(time.time())}_'
         res_tag = f'[{fmt.upper()}]'
+        ratio_tag = '' if (ratio == 'asli' or fmt == 'm4a') else f' [{ratio.replace(":", "x").upper()}]'
+        sub_tag = '' if (sub_style == 'none' or fmt == 'm4a') else ' [SUB]'
+        wm_tag = '' if (not has_wm or fmt == 'm4a') else ' [WM]'
+
+        sub_cues = []
+        if sub_style != 'none':
+            try:
+                self.log_to_ui('Mengambil teks subtitle otomatis...')
+                sub_cues = self.fetch_timed_subtitles(url, s_sec if is_cutting else 0, e_sec if is_cutting else None)
+                if sub_cues:
+                    self.log_to_ui(f'Subtitle ditemukan ({len(sub_cues)} baris)...')
+                else:
+                    self.log_to_ui('Video tanpa subtitle, melanjutkan proses...')
+            except Exception:
+                sub_cues = []
 
         if fmt == 'm4a':
             fmt_str = 'bestaudio[ext=m4a]/bestaudio/best'
@@ -962,6 +1632,7 @@ class YTClipperProAI(App):
         ]
 
         downloaded_file = None
+        src_w, src_h = 0, 0
         actual_res_label = 'Audio M4A' if fmt == 'm4a' else fmt.upper()
         last_error = None
 
@@ -989,10 +1660,10 @@ class YTClipperProAI(App):
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     if fmt != 'm4a' and info:
-                        w = info.get('width')
-                        h = info.get('height')
-                        if w and h:
-                            actual_res_label = f'{w}x{h} MP4'
+                        src_w = info.get('width') or 0
+                        src_h = info.get('height') or 0
+                        if src_w and src_h:
+                            actual_res_label = f'{src_w}x{src_h} MP4'
                     downloaded_file = ydl.prepare_filename(info)
                     if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
                         downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
@@ -1041,11 +1712,17 @@ class YTClipperProAI(App):
                     if proc.returncode != 0 or not os.path.exists(final_path):
                         raise RuntimeError('Gagal mengekstrak audio M4A pada perangkat.')
 
-                if os.path.exists(downloaded_file):
-                    try:
-                        os.remove(downloaded_file)
-                    except Exception:
-                        pass
+                if sub_cues:
+                    self.write_srt_file(sub_cues, os.path.splitext(final_path)[0] + '.srt')
+
+            elif ratio != 'asli' or (sub_style != 'none' and bool(sub_cues)) or has_wm:
+                self.log_to_ui('Merender rasio, subtitle & watermark via FFmpeg...')
+                desired_name = f'{prefix}{base_title} {res_tag}{ratio_tag}{sub_tag}{wm_tag}{cut_suffix}.mp4'
+                final_path = self.make_unique_path(base_dir, desired_name)
+                actual_res_label = self.process_video_with_effects(
+                    downloaded_file, final_path, fmt, ratio, sub_style, sub_cues, wm_cfg,
+                    is_cutting, s_sec, e_sec, src_w, src_h, base_dir, temp_tag
+                )
 
             elif is_cutting:
                 self.log_to_ui(f'Memotong klip lokal {start} - {end}...')
@@ -1066,12 +1743,6 @@ class YTClipperProAI(App):
                 if proc.returncode != 0 or not os.path.exists(final_path):
                     raise RuntimeError('Gagal memotong segmen media pada perangkat.')
 
-                if os.path.exists(downloaded_file):
-                    try:
-                        os.remove(downloaded_file)
-                    except Exception:
-                        pass
-
             else:
                 actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
                 desired_name = f'{prefix}{base_title} {res_tag}{actual_ext}'
@@ -1083,6 +1754,13 @@ class YTClipperProAI(App):
         except Exception as e:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
+        finally:
+            for f in os.listdir(base_dir):
+                if f.startswith(temp_tag):
+                    try:
+                        os.remove(os.path.join(base_dir, f))
+                    except Exception:
+                        pass
 
     def update_status(self, msg, is_error, is_live=False, is_success=False):
         self.status_label.text = msg
