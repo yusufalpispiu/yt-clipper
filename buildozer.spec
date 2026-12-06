@@ -1,11 +1,11 @@
 [app]
-title = YT Clipper
-package.name = ytclipper
+title = YT Clipper Pro AI
+package.name = ytclipperpro
 package.domain = org.alpispiu
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas
-version = 1.1
-requirements = python3==3.11.6,hostpython3==3.11.6,kivy==2.3.0,yt-dlp,ffmpeg,openssl,certifi
+source.include_exts = py,png,jpg,kv,atlas,json
+version = 2.0
+requirements = python33.11.6,hostpython33.11.6,kivy==2.3.0,yt-dlp,ffmpeg,openssl,certifi
 orientation = portrait
 fullscreen = 0
 
