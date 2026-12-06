@@ -1,13 +1,13 @@
 import json
 import os
 import re
-import ssl
 import sys
 import threading
-import traceback
-import urllib.request
-import urllib.error
-import certifi
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w')
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, 'w')
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -26,40 +26,7 @@ from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 import yt_dlp
 
-if sys.stdout is None:
-    sys.stdout = open(os.devnull, 'w')
-if sys.stderr is None:
-    sys.stderr = open(os.devnull, 'w')
-
 Window.clearcolor = (0.06, 0.06, 0.08, 1)
-Window.softinput_mode = 'below_target'
-
-
-def http_get_json(url, timeout=15):
-    ctx = ssl.create_default_context(cafile=certifi.where())
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
-        return json.loads(resp.read().decode('utf-8'))
-
-
-def http_post_json(url, payload_dict, timeout=35):
-    ctx = ssl.create_default_context(cafile=certifi.where())
-    data_bytes = json.dumps(payload_dict).encode('utf-8')
-    req = urllib.request.Request(
-        url,
-        data=data_bytes,
-        headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'},
-        method='POST',
-    )
-    try:
-        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
-            return json.loads(resp.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode('utf-8', errors='ignore')
-        try:
-            return json.loads(err_body)
-        except Exception:
-            return {'error': {'message': f'HTTP {e.code}: {err_body[:100]}'}}
 
 
 class LiveLogger:
@@ -97,7 +64,7 @@ class ModernCard(BoxLayout):
         with self.canvas.before:
             Color(*bg_color)
             self.rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(14)])
-            self.border_col = Color(*border_color)
+            Color(*border_color)
             self.border = Line(rounded_rectangle=(self.x, self.y, self.width, self.height, dp(14)), width=1.1)
         self.bind(pos=self.update_gfx, size=self.update_gfx)
 
@@ -145,31 +112,10 @@ class StyledInput(TextInput):
 
 class YTClipperPro(App):
     def build(self):
-        try:
-            return self._build_ui()
-        except Exception:
-            err_trace = traceback.format_exc()
-            box = BoxLayout(orientation='vertical', padding=dp(16))
-            lbl = Label(
-                text=f'CRASH LOG:\n{err_trace}',
-                font_size='11sp',
-                color=(1, 0.4, 0.4, 1),
-                halign='left',
-                valign='top',
-            )
-            lbl.bind(size=lbl.setter('text_size'))
-            box.add_widget(lbl)
-            return box
-
-    def _build_ui(self):
         self.selected_format = '1080p'
         self.current_mode = 'manual'
         self.format_buttons = {}
-        try:
-            data_dir = self.user_data_dir
-        except Exception:
-            data_dir = os.path.expanduser('~')
-        self.config_path = os.path.join(data_dir, 'ai_config.json')
+        self.config_path = self.get_safe_config_path()
         self.saved_cfg = self.load_config()
 
         if platform == 'android':
@@ -423,6 +369,16 @@ class YTClipperPro(App):
         return root
 
     # ==================== HELPER UI & CONFIG ====================
+    def get_safe_config_path(self):
+        if platform == 'android':
+            base = '/storage/emulated/0/Download/YTClipper'
+            try:
+                os.makedirs(base, exist_ok=True)
+                return os.path.join(base, '.ai_config.json')
+            except Exception:
+                return os.path.join(os.path.expanduser('~'), 'ai_config.json')
+        return os.path.join(os.path.expanduser('~'), '.ytclipper_ai_config.json')
+
     def make_lbl(self, text, size, color, height, markup=False):
         lbl = Label(
             text=text,
@@ -438,12 +394,12 @@ class YTClipperPro(App):
         return lbl
 
     def load_config(self):
-        if os.path.exists(self.config_path):
-            try:
+        try:
+            if os.path.exists(self.config_path):
                 with open(self.config_path, 'r', encoding='utf-8') as f:
                     return json.load(f)
-            except Exception:
-                return {}
+        except Exception:
+            pass
         return {}
 
     def save_ai_settings(self, instance=None):
@@ -663,7 +619,7 @@ class YTClipperPro(App):
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:100]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
 
-    # ==================== OTAK AI (ZERO-DOWNLOAD TRANSCRIPT ANALYZER) ====================
+    # ==================== OTAK AI (MENGGUNAKAN NETWORK ENGINE YT-DLP) ====================
     def start_ai_analysis(self, instance):
         url = self.url_input.text.strip()
         api_key = self.api_input.text.strip()
@@ -711,53 +667,61 @@ class YTClipperPro(App):
                     return
 
                 sub_url = next((s['url'] for s in sub_list if s.get('ext') == 'json3'), sub_list[0]['url'])
-                sub_data = http_get_json(sub_url, timeout=15)
+                sub_raw = ydl.urlopen(sub_url).read().decode('utf-8')
+                sub_data = json.loads(sub_raw)
 
-            baris = []
-            for event in sub_data.get('events', []):
-                if 'segs' in event and 'tStartMs' in event:
-                    detik = int(event['tStartMs'] / 1000)
-                    teks = ''.join(seg.get('utf8', '') for seg in event['segs']).strip()
-                    if teks:
-                        m, s = divmod(detik, 60)
-                        baris.append(f'[{m:02d}:{s:02d}] {teks}')
+                baris = []
+                for event in sub_data.get('events', []):
+                    if 'segs' in event and 'tStartMs' in event:
+                        detik = int(event['tStartMs'] / 1000)
+                        teks = ''.join(seg.get('utf8', '') for seg in event['segs']).strip()
+                        if teks:
+                            m, s = divmod(detik, 60)
+                            baris.append(f'[{m:02d}:{s:02d}] {teks}')
 
-            transkrip = '\n'.join(baris)
-            if not transkrip.strip():
-                Clock.schedule_once(lambda dt: self.finish_ui('Isi transkrip kosong.', True, 0))
-                return
+                transkrip = '\n'.join(baris)
+                if not transkrip.strip():
+                    Clock.schedule_once(lambda dt: self.finish_ui('Isi transkrip kosong.', True, 0))
+                    return
 
-            Clock.schedule_once(
-                lambda dt: self.set_progress(65, f'Otak {model_id} sedang memilih momen Viral & Daging...')
-            )
+                Clock.schedule_once(
+                    lambda dt: self.set_progress(65, f'Otak {model_id} sedang memilih momen Viral & Daging...')
+                )
 
-            endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}'
-            prompt = f"""
-            Kamu adalah editor konten Shorts/Reels profesional. Analisis transkrip video YouTube berjudul "{judul}".
-            Pilih 3 sampai 5 potongan terbaik (durasi ideal 30 sampai 60 detik per klip) yang:
-            1. Paling berpotensi VIRAL (hook kuat, memancing rasa penasaran, emosional, atau kontroversial).
-            2. Isinya paling DAGING & BERMANFAAT (tips inti, wawasan berharga, langkah praktis, atau cerita utama).
+                endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}'
+                prompt = f"""
+                Kamu adalah editor konten Shorts/Reels profesional. Analisis transkrip video YouTube berjudul "{judul}".
+                Pilih 3 sampai 5 potongan terbaik (durasi ideal 30 sampai 60 detik per klip) yang:
+                1. Paling berpotensi VIRAL (hook kuat, memancing rasa penasaran, emosional, atau kontroversial).
+                2. Isinya paling DAGING & BERMANFAAT (tips inti, wawasan berharga, langkah praktis, atau cerita utama).
 
-            Wajib balas HANYA dengan JSON array valid tanpa teks tambahan atau markdown:
-            [
-              {{
-                "judul": "Judul menarik untuk klip ini",
-                "tipe": "VIRAL" atau "DAGING",
-                "start": "MM:SS",
-                "end": "MM:SS",
-                "alasan": "Alasan singkat 1-2 kalimat kenapa bagian ini menarik"
-              }}
-            ]
+                Wajib balas HANYA dengan JSON array valid tanpa teks tambahan atau markdown:
+                [
+                  {{
+                    "judul": "Judul menarik untuk klip ini",
+                    "tipe": "VIRAL" atau "DAGING",
+                    "start": "MM:SS",
+                    "end": "MM:SS",
+                    "alasan": "Alasan singkat 1-2 kalimat kenapa bagian ini menarik"
+                  }}
+                ]
 
-            Transkrip:
-            {transkrip[:30000]}
-            """
+                Transkrip:
+                {transkrip[:30000]}
+                """
 
-            payload = {
-                'contents': [{'parts': [{'text': prompt}]}],
-                'generationConfig': {'temperature': 0.4},
-            }
-            res_json = http_post_json(endpoint, payload, timeout=35)
+                payload = {
+                    'contents': [{'parts': [{'text': prompt}]}],
+                    'generationConfig': {'temperature': 0.4},
+                }
+
+                req = yt_dlp.networking.Request(
+                    endpoint,
+                    data=json.dumps(payload).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'},
+                )
+                resp_raw = ydl.urlopen(req).read().decode('utf-8')
+                res_json = json.loads(resp_raw)
 
             if 'error' in res_json:
                 err_msg = res_json['error'].get('message', 'API Error')[:75]
