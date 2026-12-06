@@ -1,9 +1,14 @@
 import json
 import os
 import re
+import ssl
 import sys
 import threading
-import requests
+import traceback
+import urllib.request
+import urllib.error
+import certifi
+
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
@@ -28,6 +33,33 @@ if sys.stderr is None:
 
 Window.clearcolor = (0.06, 0.06, 0.08, 1)
 Window.softinput_mode = 'below_target'
+
+
+def http_get_json(url, timeout=15):
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def http_post_json(url, payload_dict, timeout=35):
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    data_bytes = json.dumps(payload_dict).encode('utf-8')
+    req = urllib.request.Request(
+        url,
+        data=data_bytes,
+        headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='ignore')
+        try:
+            return json.loads(err_body)
+        except Exception:
+            return {'error': {'message': f'HTTP {e.code}: {err_body[:100]}'}}
 
 
 class LiveLogger:
@@ -113,10 +145,31 @@ class StyledInput(TextInput):
 
 class YTClipperPro(App):
     def build(self):
+        try:
+            return self._build_ui()
+        except Exception:
+            err_trace = traceback.format_exc()
+            box = BoxLayout(orientation='vertical', padding=dp(16))
+            lbl = Label(
+                text=f'CRASH LOG:\n{err_trace}',
+                font_size='11sp',
+                color=(1, 0.4, 0.4, 1),
+                halign='left',
+                valign='top',
+            )
+            lbl.bind(size=lbl.setter('text_size'))
+            box.add_widget(lbl)
+            return box
+
+    def _build_ui(self):
         self.selected_format = '1080p'
         self.current_mode = 'manual'
         self.format_buttons = {}
-        self.config_path = os.path.join(self.user_data_dir, 'ai_config.json')
+        try:
+            data_dir = self.user_data_dir
+        except Exception:
+            data_dir = os.path.expanduser('~')
+        self.config_path = os.path.join(data_dir, 'ai_config.json')
         self.saved_cfg = self.load_config()
 
         if platform == 'android':
@@ -658,7 +711,7 @@ class YTClipperPro(App):
                     return
 
                 sub_url = next((s['url'] for s in sub_list if s.get('ext') == 'json3'), sub_list[0]['url'])
-                sub_data = requests.get(sub_url, timeout=15).json()
+                sub_data = http_get_json(sub_url, timeout=15)
 
             baris = []
             for event in sub_data.get('events', []):
@@ -704,8 +757,7 @@ class YTClipperPro(App):
                 'contents': [{'parts': [{'text': prompt}]}],
                 'generationConfig': {'temperature': 0.4},
             }
-            res = requests.post(endpoint, json=payload, timeout=35)
-            res_json = res.json()
+            res_json = http_post_json(endpoint, payload, timeout=35)
 
             if 'error' in res_json:
                 err_msg = res_json['error'].get('message', 'API Error')[:75]
