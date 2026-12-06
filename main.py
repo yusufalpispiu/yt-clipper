@@ -9,27 +9,6 @@ import sys
 import threading
 import time
 import urllib.request
-from kivy.app import App
-from kivy.clock import Clock
-from kivy.core.clipboard import Clipboard
-from kivy.core.text import Label as CoreLabel
-from kivy.core.window import Window
-from kivy.graphics import Color, RoundedRectangle
-from kivy.metrics import dp
-from kivy.storage.jsonstore import JsonStore
-from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.button import Button
-from kivy.uix.filechooser import FileChooserIconView
-from kivy.uix.gridlayout import GridLayout
-from kivy.uix.label import Label
-from kivy.uix.modalview import ModalView
-from kivy.uix.progressbar import ProgressBar
-from kivy.uix.scrollview import ScrollView
-from kivy.uix.spinner import Spinner
-from kivy.uix.textinput import TextInput
-from kivy.utils import platform
-import yt_dlp
-from yt_dlp.networking import Request as YdlRequest
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, 'w')
@@ -40,18 +19,97 @@ _orig_getaddrinfo = socket.getaddrinfo
 _dns_cache = {}
 _dns_lock = threading.Lock()
 
+_EMERGENCY_IPS = {
+    'www.youtube.com': ['142.250.190.78', '172.217.194.91'],
+    'youtube.com': ['142.250.190.78', '172.217.194.91'],
+    'm.youtube.com': ['142.250.190.78', '172.217.194.91'],
+    'youtu.be': ['142.250.190.78', '172.217.194.91'],
+    'youtubei.googleapis.com': ['142.250.190.74', '172.217.194.95'],
+    'www.googleapis.com': ['142.250.190.74', '172.217.194.95'],
+    'generativelanguage.googleapis.com': ['142.250.190.74', '172.217.194.95'],
+}
+
+
+def _udp_dns_query(hostname, dns_server='8.8.8.8', timeout=2.5):
+    try:
+        txid = os.urandom(2)
+        qname = b''.join(
+            bytes([len(part)]) + part.encode('ascii')
+            for part in hostname.strip('.').split('.') if part
+        ) + b'\x00'
+        packet = txid + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + qname + b'\x00\x01\x00\x01'
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(packet, (dns_server, 53))
+            resp, _ = sock.recvfrom(1024)
+        finally:
+            sock.close()
+
+        if len(resp) < 12 or resp[:2] != txid:
+            return []
+
+        qdcount = int.from_bytes(resp[4:6], 'big')
+        ancount = int.from_bytes(resp[6:8], 'big')
+        pos = 12
+
+        def _skip_name(buf, offset):
+            n = len(buf)
+            while offset < n:
+                length = buf[offset]
+                if length == 0:
+                    return offset + 1
+                if (length & 0xC0) == 0xC0:
+                    return offset + 2
+                offset += 1 + length
+            return n
+
+        for _ in range(qdcount):
+            pos = _skip_name(resp, pos) + 4
+
+        ips = []
+        for _ in range(ancount):
+            if pos >= len(resp):
+                break
+            pos = _skip_name(resp, pos)
+            if pos + 10 > len(resp):
+                break
+            rtype = int.from_bytes(resp[pos:pos + 2], 'big')
+            rdlength = int.from_bytes(resp[pos + 8:pos + 10], 'big')
+            pos += 10
+            if rtype == 1 and rdlength == 4 and pos + 4 <= len(resp):
+                ips.append(socket.inet_ntoa(resp[pos:pos + 4]))
+            pos += rdlength
+        return ips
+    except Exception:
+        return []
+
 
 def _resolve_via_doh(hostname):
     now = time.time()
+    host_l = hostname.lower().strip('.')
     with _dns_lock:
-        cached = _dns_cache.get(hostname)
+        cached = _dns_cache.get(host_l)
         if cached and (now - cached[0]) < 600:
             return cached[1]
 
+    for dns_ip in ('8.8.8.8', '1.1.1.1', '9.9.9.9', '208.67.222.222', '8.8.4.4'):
+        ips = _udp_dns_query(host_l, dns_ip, timeout=2.5)
+        if ips:
+            with _dns_lock:
+                _dns_cache[host_l] = (now, ips)
+            return ips
+
     ctx = ssl._create_unverified_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx)
+    )
     doh_urls = [
-        f'https://1.1.1.1/dns-query?name={hostname}&type=A',
-        f'https://8.8.8.8/resolve?name={hostname}&type=A',
+        f'https://1.1.1.1/dns-query?name={host_l}&type=A',
+        f'https://8.8.8.8/resolve?name={host_l}&type=A',
+        f'https://1.0.0.1/dns-query?name={host_l}&type=A',
     ]
     for url in doh_urls:
         try:
@@ -59,18 +117,22 @@ def _resolve_via_doh(hostname):
                 url,
                 headers={'Accept': 'application/dns-json', 'User-Agent': 'YTClipperPro/2.1'}
             )
-            with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+            with opener.open(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode('utf-8', errors='ignore'))
-                ips = []
-                for ans in data.get('Answer', []):
-                    if ans.get('type') == 1 and ans.get('data'):
-                        ips.append(ans['data'].strip())
+                ips = [
+                    ans['data'].strip()
+                    for ans in data.get('Answer', [])
+                    if ans.get('type') == 1 and ans.get('data')
+                ]
                 if ips:
                     with _dns_lock:
-                        _dns_cache[hostname] = (now, ips)
+                        _dns_cache[host_l] = (now, ips)
                     return ips
         except Exception:
             continue
+
+    if host_l in _EMERGENCY_IPS:
+        return _EMERGENCY_IPS[host_l]
     return []
 
 
@@ -106,6 +168,28 @@ def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 
 
 socket.getaddrinfo = _smart_getaddrinfo
+
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
+from kivy.core.text import Label as CoreLabel
+from kivy.core.window import Window
+from kivy.graphics import Color, RoundedRectangle
+from kivy.metrics import dp
+from kivy.storage.jsonstore import JsonStore
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.filechooser import FileChooserIconView
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.label import Label
+from kivy.uix.modalview import ModalView
+from kivy.uix.progressbar import ProgressBar
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.spinner import Spinner
+from kivy.uix.textinput import TextInput
+from kivy.utils import platform
+import yt_dlp
+from yt_dlp.networking import Request as YdlRequest
 
 Window.clearcolor = (0.06, 0.06, 0.08, 1)
 
