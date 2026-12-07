@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -21,40 +22,52 @@ except Exception:
 
 
 def resolve_ffmpeg_binary():
-    # 1. Coba dari imageio-ffmpeg (paling stabil di Android & PC)
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    # Prioritas 1: Binary FFmpeg yang dibundel langsung di folder app Android (bin/ffmpeg)
+    candidates = [
+        os.path.join(app_dir, 'bin', 'ffmpeg'),
+        os.path.join(app_dir, 'ffmpeg'),
+        '/data/data/org.alpispiu.ytclipperpro/files/app/bin/ffmpeg',
+        '/data/data/org.alpispiu.ytclipperpro/files/app/ffmpeg',
+    ]
+
+    # Cek juga di nativeLibraryDir Android jika ada
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass('org.kivy.android.PythonActivity')
+        ctx = PythonActivity.mActivity
+        if ctx:
+            native_dir = ctx.getApplicationInfo().nativeLibraryDir
+            if native_dir:
+                candidates.append(os.path.join(native_dir, 'libffmpeg.so'))
+                candidates.append(os.path.join(native_dir, 'ffmpeg'))
+    except Exception:
+        pass
+
+    for cand in candidates:
+        if os.path.isfile(cand):
+            try:
+                st = os.stat(cand)
+                os.chmod(cand, st.st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+            except Exception:
+                pass
+            return cand
+
+    # Prioritas 2: imageio-ffmpeg (untuk PC Windows/Mac/Linux)
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and os.path.isfile(exe):
-            try:
-                os.chmod(exe, 0o755)
-            except Exception:
-                pass
             return exe
     except Exception:
         pass
 
-    # 2. Coba dari static-ffmpeg
-    try:
-        import static_ffmpeg
-        static_ffmpeg.add_paths()
-    except Exception:
-        pass
-
-    # 3. Coba cari di PATH sistem atau folder native libs Android
+    # Prioritas 3: PATH sistem
     found = shutil.which('ffmpeg')
     if found:
         return found
 
-    if sys.platform.startswith('linux'):
-        app_dir = os.path.dirname(os.path.abspath(__file__))
-        for cand in [
-            os.path.join(app_dir, 'ffmpeg'),
-            '/data/data/org.alpispiu.ytclipperpro/files/app/ffmpeg',
-        ]:
-            if os.path.isfile(cand):
-                return cand
-    return 'ffmpeg'
+    return None
 
 
 FFMPEG_BIN = resolve_ffmpeg_binary()
@@ -603,8 +616,9 @@ class YTClipperProAI(App):
         self.card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
         self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(10))
         self.card_status.add_widget(self.progress_bar)
+        ffmpeg_note = 'FFmpeg Siap' if FFMPEG_BIN else 'Mode Unduh Langsung'
         self.status_label = Label(
-            text='Siap. Hasil tersimpan di folder Download/YTClipper.',
+            text=f'Siap ({ffmpeg_note}). Hasil di Download/YTClipper.',
             font_size='11.5sp',
             color=(0.75, 0.78, 0.85, 1),
             size_hint_y=None,
@@ -945,8 +959,6 @@ class YTClipperProAI(App):
         ).start()
 
     def _extract_yt_info_safe(self, url):
-        # Jangan aktifkan writesubtitles/writeautomaticsub di ydl_opts agar yt-dlp
-        # tidak menembak puluhan URL timedtext sekaligus yang memicu HTTP 429!
         client_sets = [
             ['tv_embedded', 'ios'],
             ['visionos', 'android'],
@@ -1046,10 +1058,8 @@ class YTClipperProAI(App):
                         transcript_joined = transcript_joined[:18000]
                     return title, duration, transcript_joined, True
             except Exception:
-                # Jika terkena 429 pada endpoint subtitle, jatuh ke mode analisis metadata/chapters
                 pass
 
-        # Fallback cerdas jika video tidak punya transkrip atau subtitle dibatasi 429
         fallback_lines = [f'Judul Video: {title}', f'Durasi Total: {self.sec_to_mmss(duration)}']
         if chapters:
             fallback_lines.append('Daftar Bab (Chapters):')
@@ -1168,7 +1178,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.1'
+            'User-Agent': 'YTClipperPro/2.2'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -1400,6 +1410,8 @@ class YTClipperProAI(App):
         ).start()
 
     def ffmpeg_has_ass(self):
+        if not FFMPEG_BIN:
+            return False
         if self._ffmpeg_ass_supported is not None:
             return self._ffmpeg_ass_supported
         try:
@@ -1411,6 +1423,8 @@ class YTClipperProAI(App):
         return self._ffmpeg_ass_supported
 
     def run_ffmpeg_encode(self, in_args, filter_args, map_args, final_path):
+        if not FFMPEG_BIN:
+            return False, 'Binary FFmpeg tidak tersedia di perangkat.'
         encoder_profiles = [
             ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p'],
             ['-c:v', 'mpeg4', '-q:v', '5', '-pix_fmt', 'yuv420p'],
@@ -1751,7 +1765,11 @@ class YTClipperProAI(App):
             fmt_sort = ['acodec:m4a', 'abr']
         else:
             target_res = '1080' if fmt == '1080p' else ('480' if fmt == '480p' else '720')
-            fmt_str = 'bestvideo+bestaudio/best'
+            # Jika FFmpeg tersedia, bisa gabung bestvideo+bestaudio; jika tidak, pakai single-stream MP4 agar langsung jadi!
+            if FFMPEG_BIN:
+                fmt_str = 'bestvideo+bestaudio/best[ext=mp4]/best'
+            else:
+                fmt_str = 'best[ext=mp4]/best'
             fmt_sort = [f'res:{target_res}', 'vcodec:h264', 'acodec:m4a', 'ext:mp4:m4a']
 
         client_profiles = [
@@ -1773,15 +1791,16 @@ class YTClipperProAI(App):
                 'overwrites': True,
                 'socket_timeout': 25,
                 'retries': 3,
-                'ffmpeg_location': FFMPEG_BIN,
                 'format': fmt_str,
                 'format_sort': fmt_sort,
                 'logger': LiveLogger(self.log_to_ui),
                 'noprogress': False,
                 'progress_hooks': [self.progress_hook],
             }
-            if fmt != 'm4a':
-                ydl_opts['merge_output_format'] = 'mp4'
+            if FFMPEG_BIN:
+                ydl_opts['ffmpeg_location'] = FFMPEG_BIN
+                if fmt != 'm4a':
+                    ydl_opts['merge_output_format'] = 'mp4'
             if clients is not None:
                 ydl_opts['extractor_args'] = {'youtube': {'player_client': clients}}
 
@@ -1832,17 +1851,20 @@ class YTClipperProAI(App):
                 desired_name = f'{prefix}{base_title} {res_tag}{cut_suffix}.m4a'
                 final_path = self.make_unique_path(base_dir, desired_name)
 
-                trim_args = ['-ss', str(s_sec), '-to', str(e_sec)] if is_cutting else []
-                is_already_m4a = downloaded_file.lower().endswith('.m4a')
-                audio_codec_args = ['-c:a', 'copy'] if is_already_m4a else ['-c:a', 'aac', '-b:a', '192k']
+                if FFMPEG_BIN:
+                    trim_args = ['-ss', str(s_sec), '-to', str(e_sec)] if is_cutting else []
+                    is_already_m4a = downloaded_file.lower().endswith('.m4a')
+                    audio_codec_args = ['-c:a', 'copy'] if is_already_m4a else ['-c:a', 'aac', '-b:a', '192k']
 
-                cmd = [FFMPEG_BIN, '-y', *trim_args, '-i', downloaded_file, '-vn', *audio_codec_args, final_path]
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if proc.returncode != 0 or not os.path.exists(final_path):
-                    cmd_fallback = [FFMPEG_BIN, '-y', *trim_args, '-i', downloaded_file, '-vn', '-c:a', 'aac', '-b:a', '192k', final_path]
-                    proc = subprocess.run(cmd_fallback, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    cmd = [FFMPEG_BIN, '-y', *trim_args, '-i', downloaded_file, '-vn', *audio_codec_args, final_path]
+                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     if proc.returncode != 0 or not os.path.exists(final_path):
-                        raise RuntimeError('Gagal mengekstrak audio M4A pada perangkat.')
+                        cmd_fallback = [FFMPEG_BIN, '-y', *trim_args, '-i', downloaded_file, '-vn', '-c:a', 'aac', '-b:a', '192k', final_path]
+                        proc = subprocess.run(cmd_fallback, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        if proc.returncode != 0 or not os.path.exists(final_path):
+                            shutil.move(downloaded_file, final_path)
+                else:
+                    shutil.move(downloaded_file, final_path)
 
                 if sub_cues:
                     self.write_srt_file(sub_cues, os.path.splitext(final_path)[0] + '.srt')
@@ -1851,10 +1873,26 @@ class YTClipperProAI(App):
                 self.log_to_ui('Merender rasio, subtitle & watermark via FFmpeg...')
                 desired_name = f'{prefix}{base_title} {res_tag}{ratio_tag}{sub_tag}{wm_tag}{cut_suffix}.mp4'
                 final_path = self.make_unique_path(base_dir, desired_name)
-                actual_res_label = self.process_video_with_effects(
-                    downloaded_file, final_path, fmt, ratio, sub_style, sub_cues, wm_cfg,
-                    is_cutting, s_sec, e_sec, src_w, src_h, base_dir, temp_tag
-                )
+                try:
+                    actual_res_label = self.process_video_with_effects(
+                        downloaded_file, final_path, fmt, ratio, sub_style, sub_cues, wm_cfg,
+                        is_cutting, s_sec, e_sec, src_w, src_h, base_dir, temp_tag
+                    )
+                except Exception as render_err:
+                    # ANTI-BUANG KUOTA: Selamatkan file video hasil unduhan jika FFmpeg gagal!
+                    actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
+                    rescue_name = f'{prefix}{base_title} {res_tag} [RAW]{actual_ext}'
+                    final_path = self.make_unique_path(base_dir, rescue_name)
+                    shutil.move(downloaded_file, final_path)
+                    saved_name = os.path.basename(final_path)
+                    Clock.schedule_once(
+                        lambda dt: self.finish_ui(
+                            f'Video asli diselamatkan ({saved_name[:28]}), efek dilewati: {str(render_err)[:45]}',
+                            False,
+                            100
+                        )
+                    )
+                    return
 
             elif is_cutting:
                 self.log_to_ui(f'Memotong klip lokal {start} - {end}...')
@@ -1862,18 +1900,21 @@ class YTClipperProAI(App):
                 desired_name = f'{prefix}{base_title} {res_tag}{cut_suffix}{actual_ext}'
                 final_path = self.make_unique_path(base_dir, desired_name)
 
-                cmd = [
-                    FFMPEG_BIN, '-y',
-                    '-ss', str(s_sec),
-                    '-to', str(e_sec),
-                    '-i', downloaded_file,
-                    '-c', 'copy',
-                    '-avoid_negative_ts', 'make_zero',
-                    final_path
-                ]
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if proc.returncode != 0 or not os.path.exists(final_path):
-                    raise RuntimeError('Gagal memotong segmen media pada perangkat.')
+                if FFMPEG_BIN:
+                    cmd = [
+                        FFMPEG_BIN, '-y',
+                        '-ss', str(s_sec),
+                        '-to', str(e_sec),
+                        '-i', downloaded_file,
+                        '-c', 'copy',
+                        '-avoid_negative_ts', 'make_zero',
+                        final_path
+                    ]
+                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    if proc.returncode != 0 or not os.path.exists(final_path):
+                        shutil.move(downloaded_file, final_path)
+                else:
+                    shutil.move(downloaded_file, final_path)
             else:
                 actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
                 desired_name = f'{prefix}{base_title} {res_tag}{actual_ext}'
