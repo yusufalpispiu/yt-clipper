@@ -23,7 +23,6 @@ except Exception:
 
 def resolve_ffmpeg_binary():
     app_dir = os.path.dirname(os.path.abspath(__file__))
-    # Prioritas 1: Binary FFmpeg yang dibundel langsung di folder app Android (bin/ffmpeg)
     candidates = [
         os.path.join(app_dir, 'bin', 'ffmpeg'),
         os.path.join(app_dir, 'ffmpeg'),
@@ -31,7 +30,6 @@ def resolve_ffmpeg_binary():
         '/data/data/org.alpispiu.ytclipperpro/files/app/ffmpeg',
     ]
 
-    # Cek juga di nativeLibraryDir Android jika ada
     try:
         from jnius import autoclass
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
@@ -53,7 +51,6 @@ def resolve_ffmpeg_binary():
                 pass
             return cand
 
-    # Prioritas 2: imageio-ffmpeg (untuk PC Windows/Mac/Linux)
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -62,7 +59,6 @@ def resolve_ffmpeg_binary():
     except Exception:
         pass
 
-    # Prioritas 3: PATH sistem
     found = shutil.which('ffmpeg')
     if found:
         return found
@@ -91,6 +87,7 @@ from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 import yt_dlp
 from yt_dlp.networking import Request as YdlRequest
+from yt_dlp.utils import download_range_func
 
 Window.clearcolor = (0.06, 0.06, 0.08, 1)
 
@@ -175,6 +172,12 @@ class StyledInput(TextInput):
 
 class YTClipperProAI(App):
     def build(self):
+        self.source_type = 'youtube'  # 'youtube' atau 'local'
+        self.local_video_path = ''
+        self.local_srt_path = ''
+        self.cached_local_sub_cues = []
+        self.cached_local_video_for_cues = ''
+
         self.current_mode = 'manual'
         self.selected_format = '720p'
         self.selected_ratio = 'asli'
@@ -183,6 +186,7 @@ class YTClipperProAI(App):
         self.selected_wm_pos = 'top_right'
         self.wm_logo_path = ''
         self._ffmpeg_ass_supported = None
+        self._ffmpeg_drawtext_supported = None
         self.is_busy = False
         self.format_buttons = {}
         self.ratio_buttons = {}
@@ -238,7 +242,7 @@ class YTClipperProAI(App):
         top_row.add_widget(self.model_badge)
 
         sub_lbl = Label(
-            text='Unduh & Potong Video YouTube Presisi Tinggi',
+            text='Unduh YouTube & Edit Video Lokal AI Presisi Tinggi',
             font_size='12sp',
             color=(0.60, 0.62, 0.68, 1),
             size_hint_y=None,
@@ -251,11 +255,43 @@ class YTClipperProAI(App):
         header.add_widget(sub_lbl)
         self.main_box.add_widget(header)
 
-        # --- CARD 1: TAUTAN VIDEO ---
-        card_url = ModernCard()
-        card_url.add_widget(self.make_lbl('[b]TAUTAN VIDEO[/b]', 11.5, (0.75, 0.77, 0.82, 1), 18, True))
+        # --- CARD 1: SUMBER VIDEO (LINK YOUTUBE ATAU FILE LOKAL) ---
+        card_src = ModernCard()
+        src_top = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+        src_top.add_widget(self.make_lbl('[b]SUMBER VIDEO[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        self.src_badge_lbl = Label(
+            text='LINK YOUTUBE',
+            font_size='10sp',
+            bold=True,
+            color=(1.0, 0.42, 0.45, 1),
+            size_hint_x=None,
+            width=dp(105),
+            halign='right',
+            valign='middle'
+        )
+        self.src_badge_lbl.bind(size=self.src_badge_lbl.setter('text_size'))
+        src_top.add_widget(self.src_badge_lbl)
+        card_src.add_widget(src_top)
+
+        src_switch_grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(38))
+        self.btn_src_yt = RoundedButton(text='LINK YOUTUBE', font_size='11.5sp', bold=True, btn_color=(0.88, 0.16, 0.22, 1), radius=10)
+        self.btn_src_yt.bind(on_press=lambda inst: self.switch_source_type('youtube'))
+
+        self.btn_src_local = RoundedButton(text='VIDEO LOKAL (HP/PC)', font_size='11.5sp', bold=True, btn_color=(0.17, 0.18, 0.23, 1), radius=10)
+        self.btn_src_local.bind(on_press=lambda inst: self.switch_source_type('local'))
+
+        src_switch_grid.add_widget(self.btn_src_yt)
+        src_switch_grid.add_widget(self.btn_src_local)
+        card_src.add_widget(src_switch_grid)
+
+        self.src_input_container = BoxLayout(orientation='vertical', size_hint_y=None)
+        self.src_input_container.bind(minimum_height=self.src_input_container.setter('height'))
+
+        # Sub-panel Link YouTube
+        self.box_src_yt = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None)
+        self.box_src_yt.bind(minimum_height=self.box_src_yt.setter('height'))
         self.url_input = StyledInput(hint_text='https://youtu.be/...')
-        card_url.add_widget(self.url_input)
+        self.box_src_yt.add_widget(self.url_input)
 
         btn_row = BoxLayout(orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(42))
         btn_paste = RoundedButton(text='TEMPEL LINK', font_size='12.5sp', bold=True, btn_color=(0.20, 0.22, 0.28, 1), radius=10)
@@ -264,10 +300,37 @@ class YTClipperProAI(App):
         btn_clear.bind(on_press=self.clear_inputs)
         btn_row.add_widget(btn_paste)
         btn_row.add_widget(btn_clear)
-        card_url.add_widget(btn_row)
-        self.main_box.add_widget(card_url)
+        self.box_src_yt.add_widget(btn_row)
 
-        # --- MODE SWITCHER (2 TABS) ---
+        # Sub-panel Video Lokal
+        self.box_src_local = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None)
+        self.box_src_local.bind(minimum_height=self.box_src_local.setter('height'))
+        self.local_file_lbl = Label(
+            text='Belum ada file video lokal dipilih (MP4/MKV/MOV).',
+            font_size='11.5sp',
+            color=(0.75, 0.78, 0.85, 1),
+            size_hint_y=None,
+            height=dp(36),
+            halign='left',
+            valign='middle'
+        )
+        self.local_file_lbl.bind(size=self.local_file_lbl.setter('text_size'))
+        self.box_src_local.add_widget(self.local_file_lbl)
+
+        local_btn_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(42))
+        btn_pick_vid = RoundedButton(text='PILIH VIDEO DARI GALERI / FOLDER', font_size='11.5sp', bold=True, btn_color=(0.12, 0.56, 0.92, 1), radius=10)
+        btn_pick_vid.bind(on_press=self.open_local_video_picker)
+        btn_clear_local = RoundedButton(text='RESET', font_size='11.5sp', bold=True, btn_color=(0.18, 0.18, 0.22, 1), radius=10, size_hint_x=0.35)
+        btn_clear_local.bind(on_press=self.clear_inputs)
+        local_btn_row.add_widget(btn_pick_vid)
+        local_btn_row.add_widget(btn_clear_local)
+        self.box_src_local.add_widget(local_btn_row)
+
+        self.src_input_container.add_widget(self.box_src_yt)
+        card_src.add_widget(self.src_input_container)
+        self.main_box.add_widget(card_src)
+
+        # --- MODE SWITCHER (2 TABS: MANUAL VS AI) ---
         card_tabs = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
         card_tabs.padding = [dp(6), dp(6), dp(6), dp(6)]
         tab_grid = GridLayout(cols=2, spacing=dp(6), size_hint_y=None, height=dp(42))
@@ -309,13 +372,13 @@ class YTClipperProAI(App):
         time_grid.add_widget(start_col)
         time_grid.add_widget(end_col)
         self.panel_manual.add_widget(time_grid)
-        self.panel_manual.add_widget(self.make_lbl('Biarkan kosong jika ingin mengunduh video penuh.', 11, (0.52, 0.54, 0.60, 1), 18))
+        self.panel_manual.add_widget(self.make_lbl('Hanya segmen menit yang dipilih saja yang diunduh (hemat kuota).', 11, (0.52, 0.54, 0.60, 1), 18))
 
         # PANEL AI OTOMATIS
         self.panel_ai = ModernCard(bg_color=(0.12, 0.11, 0.16, 1))
         ai_top = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
-        ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & DAGING[/b]', 11.5, (0.82, 0.72, 1.0, 1), 20, True))
-        zero_dl_lbl = Label(text='Hemat Kuota', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(95), halign='right')
+        ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & SUBTITLE[/b]', 11.5, (0.82, 0.72, 1.0, 1), 20, True))
+        zero_dl_lbl = Label(text='YT & Lokal', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(85), halign='right')
         zero_dl_lbl.bind(size=zero_dl_lbl.setter('text_size'))
         ai_top.add_widget(zero_dl_lbl)
         self.panel_ai.add_widget(ai_top)
@@ -384,8 +447,8 @@ class YTClipperProAI(App):
         self.panel_ai.add_widget(key_row)
 
         self.btn_analyze_ai = RoundedButton(
-            text='ANALISIS MOMEN VIRAL & DAGING (AI)',
-            font_size='12.5sp',
+            text='ANALISIS MOMEN VIRAL & SUBTITLE (AI)',
+            font_size='12sp',
             bold=True,
             btn_color=(0.54, 0.22, 0.96, 1),
             radius=12,
@@ -396,11 +459,11 @@ class YTClipperProAI(App):
         self.panel_ai.add_widget(self.btn_analyze_ai)
 
         info_hint = Label(
-            text='AI membaca transkrip teks video (atau judul & deskripsi jika video tidak memiliki subtitle).',
+            text='Mendukung analisis YouTube maupun audio Video Lokal (Gemini otomatis membuat subtitle & rekomendasi klip).',
             font_size='10.5sp',
             color=(0.60, 0.63, 0.70, 1),
             size_hint_y=None,
-            height=dp(34),
+            height=dp(36),
             halign='left',
             valign='middle'
         )
@@ -648,6 +711,8 @@ class YTClipperProAI(App):
                 ]
                 if hasattr(Permission, 'READ_MEDIA_IMAGES'):
                     perms.append(Permission.READ_MEDIA_IMAGES)
+                if hasattr(Permission, 'READ_MEDIA_VIDEO'):
+                    perms.append(Permission.READ_MEDIA_VIDEO)
                 request_permissions(perms)
             except Exception:
                 pass
@@ -656,6 +721,26 @@ class YTClipperProAI(App):
         lbl = Label(text=text, markup=markup, font_size=f'{size}sp', color=color, size_hint_y=None, height=dp(height), halign='left')
         lbl.bind(size=lbl.setter('text_size'))
         return lbl
+
+    def switch_source_type(self, src_type):
+        if self.source_type == src_type:
+            return
+        self.source_type = src_type
+        self.src_input_container.clear_widgets()
+        if src_type == 'youtube':
+            self.btn_src_yt.set_color((0.88, 0.16, 0.22, 1))
+            self.btn_src_local.set_color((0.17, 0.18, 0.23, 1))
+            self.src_badge_lbl.text = 'LINK YOUTUBE'
+            self.src_badge_lbl.color = (1.0, 0.42, 0.45, 1)
+            self.src_input_container.add_widget(self.box_src_yt)
+            self.dl_btn.text = 'MULAI UNDUH SEKARANG'
+        else:
+            self.btn_src_local.set_color((0.12, 0.56, 0.92, 1))
+            self.btn_src_yt.set_color((0.17, 0.18, 0.23, 1))
+            self.src_badge_lbl.text = 'VIDEO LOKAL'
+            self.src_badge_lbl.color = (0.40, 0.82, 1.0, 1)
+            self.src_input_container.add_widget(self.box_src_local)
+            self.dl_btn.text = 'PROSES & POTONG VIDEO LOKAL'
 
     def switch_mode(self, mode):
         if self.current_mode == mode:
@@ -712,7 +797,7 @@ class YTClipperProAI(App):
         self.ai_results_box.clear_widgets()
         box = ModernCard(bg_color=(0.08, 0.08, 0.11, 1))
         lbl = Label(
-            text='Tempel link video di atas, isi API Key, lalu tekan Analisis untuk menemukan titik hook viral & materi daging tanpa mengunduh video penuh.',
+            text='Tempel link YouTube atau pilih Video Lokal di atas, isi API Key, lalu tekan Analisis untuk mencari momen klip & subtitle otomatis.',
             font_size='11sp',
             color=(0.55, 0.58, 0.65, 1),
             size_hint_y=None,
@@ -737,11 +822,141 @@ class YTClipperProAI(App):
         if self.is_busy:
             return
         self.url_input.text = ''
+        self.local_video_path = ''
+        self.local_srt_path = ''
+        self.cached_local_sub_cues = []
+        self.cached_local_video_for_cues = ''
+        self.local_file_lbl.text = 'Belum ada file video lokal dipilih (MP4/MKV/MOV).'
         self.start_input.text = ''
         self.end_input.text = ''
         self.ai_prefill_lbl.text = ''
         self.progress_bar.value = 0
         self.update_status('Kolom dibersihkan. Siap digunakan.', False)
+
+    def open_local_video_picker(self, instance):
+        if self.is_busy:
+            return
+        if platform == 'android':
+            try:
+                from android import activity
+                from jnius import autoclass
+
+                Intent = autoclass('android.content.Intent')
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+
+                def _on_video_result(request_code, result_code, intent):
+                    if request_code != 9043:
+                        return
+                    activity.unbind(on_activity_result=_on_video_result)
+                    if result_code == -1 and intent is not None:
+                        uri = intent.getData()
+                        if uri is not None:
+                            threading.Thread(target=self._resolve_android_video_uri, args=(uri,), daemon=True).start()
+
+                activity.bind(on_activity_result=_on_video_result)
+                pick_intent = Intent(Intent.ACTION_GET_CONTENT)
+                pick_intent.setType('video/*')
+                pick_intent.addCategory(Intent.CATEGORY_OPENABLE)
+                PythonActivity.mActivity.startActivityForResult(pick_intent, 9043)
+                return
+            except Exception as e:
+                self.update_status(f'Gagal membuka pemilih video: {str(e)[:60]}', True)
+                return
+
+        # Untuk PC (Windows / Linux / macOS): cari video terbaru di folder YTClipper / Downloads / Videos
+        for folder in ('~/Downloads/YTClipper', '~/Downloads', '~/Videos'):
+            exp = os.path.expanduser(folder)
+            if os.path.isdir(exp):
+                vids = [
+                    os.path.join(exp, fn) for fn in os.listdir(exp)
+                    if fn.lower().endswith(('.mp4', '.mkv', '.mov', '.webm')) and not fn.startswith('_tmp_')
+                ]
+                if vids:
+                    vids.sort(key=os.path.getmtime, reverse=True)
+                    chosen = vids[0]
+                    self._set_selected_local_video(chosen, os.path.basename(chosen))
+                    return
+        self.update_status('Simpan file video (.mp4) di folder Downloads atau Videos.', True)
+
+    def _resolve_android_video_uri(self, uri):
+        Clock.schedule_once(lambda dt: self.set_progress(15, 'Memuat video lokal dari penyimpanan...'))
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            OpenableColumns = autoclass('android.provider.OpenableColumns')
+            resolver = PythonActivity.mActivity.getContentResolver()
+
+            display_name = f'local_video_{int(time.time())}.mp4'
+            try:
+                cursor = resolver.query(uri, None, None, None, None)
+                if cursor is not None:
+                    if cursor.moveToFirst():
+                        name_idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if name_idx != -1:
+                            raw_dn = cursor.getString(name_idx)
+                            if raw_dn:
+                                display_name = raw_dn
+                    cursor.close()
+            except Exception:
+                pass
+
+            # Cek apakah file asli sudah ada langsung di Download/YTClipper atau Download agar hemat ruang
+            direct_candidates = [
+                os.path.join('/storage/emulated/0/Download/YTClipper', display_name),
+                os.path.join('/storage/emulated/0/Download', display_name),
+                os.path.join('/storage/emulated/0/Movies', display_name),
+                os.path.join('/storage/emulated/0/DCIM/Camera', display_name),
+            ]
+            for dc in direct_candidates:
+                if os.path.isfile(dc) and os.path.getsize(dc) > 1024:
+                    Clock.schedule_once(lambda dt, p=dc, n=display_name: self._set_selected_local_video(p, n))
+                    return
+
+            # Salin stream URI ke cache sementara aplikasi (buffered chunk 256 KB agar cepat & hemat RAM)
+            data_dir = self.user_data_dir if hasattr(self, 'user_data_dir') else '.'
+            os.makedirs(data_dir, exist_ok=True)
+            for old_f in os.listdir(data_dir):
+                if old_f.startswith('picked_local_'):
+                    try:
+                        os.remove(os.path.join(data_dir, old_f))
+                    except Exception:
+                        pass
+
+            ext = os.path.splitext(display_name)[1] or '.mp4'
+            dest_path = os.path.join(data_dir, f'picked_local_{int(time.time())}{ext}')
+            inp_stream = resolver.openInputStream(uri)
+            if inp_stream is None:
+                raise RuntimeError('Tidak dapat membaca stream video dari galeri.')
+
+            buf = bytearray(262144)
+            with open(dest_path, 'wb') as out_f:
+                while True:
+                    n = inp_stream.read(buf)
+                    if n <= 0:
+                        break
+                    out_f.write(buf[:n])
+            inp_stream.close()
+
+            Clock.schedule_once(lambda dt, p=dest_path, n=display_name: self._set_selected_local_video(p, n))
+        except Exception as e:
+            Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal memuat video lokal: {str(e)[:75]}', True, 0))
+
+    def _set_selected_local_video(self, path, display_name):
+        self.local_video_path = path
+        self.cached_local_sub_cues = []
+        self.cached_local_video_for_cues = ''
+        size_mb = round(os.path.getsize(path) / (1024 * 1024), 1)
+        self.local_file_lbl.text = f'Terpilih: {display_name[:36]} ({size_mb} MB)'
+
+        # Cek otomatis jika ada file .srt dengan nama sama di folder yang sama
+        srt_cand = os.path.splitext(path)[0] + '.srt'
+        if os.path.isfile(srt_cand):
+            self.local_srt_path = srt_cand
+            self.update_status(f'Video & file subtitle .srt lokal dimuat ({size_mb} MB).', False, is_success=True)
+        else:
+            self.local_srt_path = ''
+            self.update_status(f'Video lokal siap diedit/dianalisis AI ({size_mb} MB).', False, is_success=True)
+        self.progress_bar.value = 0
 
     def select_format(self, key):
         self.selected_format = key
@@ -849,16 +1064,14 @@ class YTClipperProAI(App):
 
             data_dir = self.user_data_dir if hasattr(self, 'user_data_dir') else '.'
             dest_path = os.path.join(data_dir, 'custom_watermark_logo.png')
-            buf = bytearray()
-            while True:
-                b = inp_stream.read()
-                if b == -1:
-                    break
-                buf.append(b & 0xFF)
-            inp_stream.close()
-
+            buf = bytearray(65536)
             with open(dest_path, 'wb') as f:
-                f.write(buf)
+                while True:
+                    n = inp_stream.read(buf)
+                    if n <= 0:
+                        break
+                    f.write(buf[:n])
+            inp_stream.close()
 
             def _ui_done(dt):
                 self.wm_logo_path = dest_path
@@ -908,7 +1121,7 @@ class YTClipperProAI(App):
         return f'{m:02d}:{s:02d}'
 
     def time_to_sec(self, t_str):
-        parts = [int(p) for p in t_str.strip().split(':')]
+        parts = [int(float(p)) for p in t_str.strip().split(':')]
         if len(parts) == 2:
             return parts[0] * 60 + parts[1]
         if len(parts) == 3:
@@ -927,22 +1140,93 @@ class YTClipperProAI(App):
     def is_valid_youtube_url(self, url):
         return bool(re.match(r'^https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/.+', url.strip(), re.IGNORECASE))
 
+    def probe_local_video_info(self, video_path):
+        w, h, dur = 0, 0, 0
+        if not FFMPEG_BIN or not os.path.isfile(video_path):
+            return w, h, dur
+        try:
+            proc = subprocess.run([FFMPEG_BIN, '-i', video_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out = (proc.stdout + proc.stderr).decode('utf-8', errors='ignore')
+            m_dur = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', out)
+            if m_dur:
+                dur = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
+            m_res = re.search(r'Video:.*?(\d{2,5})x(\d{2,5})', out)
+            if m_res:
+                w, h = int(m_res.group(1)), int(m_res.group(2))
+        except Exception:
+            pass
+        return w, h, dur
+
+    def parse_srt_file(self, srt_path, offset_sec=0, end_sec=None):
+        if not srt_path or not os.path.isfile(srt_path):
+            return []
+        try:
+            with open(srt_path, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+        except Exception:
+            return []
+
+        blocks = re.split(r'\n\s*\n', content.strip())
+        cues = []
+        for blk in blocks:
+            lines = [l.strip() for l in blk.splitlines() if l.strip()]
+            if len(lines) < 2:
+                continue
+            time_line = lines[1] if '-->' in lines[1] else (lines[0] if '-->' in lines[0] else '')
+            if '-->' not in time_line:
+                continue
+            m = re.findall(r'(\d+):(\d+):(\d+)[,\.](\d+)', time_line)
+            if len(m) < 2:
+                continue
+            st = int(m[0][0]) * 3600 + int(m[0][1]) * 60 + int(m[0][2]) + int(m[0][3]) / 1000.0
+            en = int(m[1][0]) * 3600 + int(m[1][1]) * 60 + int(m[1][2]) + int(m[1][3]) / 1000.0
+            txt_idx = 2 if '-->' in lines[1] else 1
+            txt = ' '.join(lines[txt_idx:]).strip()
+            if not txt:
+                continue
+            if end_sec is not None:
+                if en <= offset_sec or st >= end_sec:
+                    continue
+                st = max(0.0, st - offset_sec)
+                en = min(float(end_sec - offset_sec), en - offset_sec)
+            if en - st >= 0.2:
+                cues.append((round(st, 2), round(en, 2), txt))
+        return cues
+
     def start_ai_analysis(self, instance):
         if self.is_busy:
             return
-        url = self.url_input.text.strip()
         api_key = self.api_key_input.text.strip()
         provider = self.provider_spinner.text
         model_id = self.get_active_model()
 
+        if not api_key:
+            self.update_status(f'Masukkan API Key {provider} lalu klik Simpan Key!', True)
+            return
+
+        if self.source_type == 'local':
+            if not self.local_video_path or not os.path.isfile(self.local_video_path):
+                self.update_status('Pilih file video lokal terlebih dahulu!', True)
+                return
+            self.is_busy = True
+            self.btn_analyze_ai.disabled = True
+            self.btn_analyze_ai.set_color((0.35, 0.28, 0.48, 1))
+            self.btn_analyze_ai.text = f'MENGANALISIS AUDIO VIDEO ({model_id})...'
+            self.progress_bar.value = 18
+            self.update_status('Mengekstrak audio ringan dari video lokal untuk AI...', False, is_live=True)
+            threading.Thread(
+                target=self.run_local_ai_pipeline,
+                args=(self.local_video_path, api_key, provider, model_id),
+                daemon=True
+            ).start()
+            return
+
+        url = self.url_input.text.strip()
         if not url:
             self.update_status('Masukkan tautan video YouTube dahulu!', True)
             return
         if not self.is_valid_youtube_url(url):
             self.update_status('Tautan tidak valid! Gunakan link youtube.com atau youtu.be.', True)
-            return
-        if not api_key:
-            self.update_status(f'Masukkan API Key {provider} lalu klik Simpan Key!', True)
             return
 
         self.is_busy = True
@@ -1073,9 +1357,14 @@ class YTClipperProAI(App):
             raise RuntimeError('Video ini tidak memiliki transkrip maupun informasi bab.')
         return title, duration, '\n'.join(fallback_lines), False
 
-    def ydl_http_json(self, ydl_net, url, payload=None, headers=None):
+    def ydl_http_json(self, ydl_net, url, payload=None, headers=None, raw_bytes=None):
         req_headers = headers or {}
-        data_bytes = json.dumps(payload).encode('utf-8') if payload is not None else None
+        if raw_bytes is not None:
+            data_bytes = raw_bytes
+        elif payload is not None:
+            data_bytes = json.dumps(payload).encode('utf-8')
+        else:
+            data_bytes = None
         req = YdlRequest(url, data=data_bytes, headers=req_headers)
         try:
             raw = ydl_net.urlopen(req).read().decode('utf-8', errors='ignore')
@@ -1099,6 +1388,167 @@ class YTClipperProAI(App):
                 except Exception:
                     return status_code, {'_http_error': err_body[:120]}
             return status_code, {'_http_error': str(e)}
+
+    def upload_audio_to_gemini_files(self, ydl_net, api_key, audio_path):
+        file_size = os.path.getsize(audio_path)
+        start_url = f'https://generativelanguage.googleapis.com/upload/v1beta/files?key={api_key}'
+        start_headers = {
+            'X-Goog-Upload-Protocol': 'resumable',
+            'X-Goog-Upload-Command': 'start',
+            'X-Goog-Upload-Header-Content-Length': str(file_size),
+            'X-Goog-Upload-Header-Content-Type': 'audio/mp3',
+            'Content-Type': 'application/json',
+        }
+        start_body = json.dumps({'file': {'display_name': os.path.basename(audio_path)}}).encode('utf-8')
+        req = YdlRequest(start_url, data=start_body, headers=start_headers)
+        resp = ydl_net.urlopen(req)
+        upload_url = resp.headers.get('X-Goog-Upload-URL') or resp.headers.get('x-goog-upload-url')
+        if not upload_url:
+            raise RuntimeError('Gagal mendapatkan URL upload Gemini Files API.')
+
+        with open(audio_path, 'rb') as f:
+            audio_bytes = f.read()
+
+        up_headers = {
+            'Content-Length': str(file_size),
+            'X-Goog-Upload-Offset': '0',
+            'X-Goog-Upload-Command': 'upload, finalize',
+        }
+        code, res_json = self.ydl_http_json(ydl_net, upload_url, headers=up_headers, raw_bytes=audio_bytes)
+        if code != 200 or 'file' not in res_json:
+            raise RuntimeError(res_json.get('_http_error', f'Upload audio gagal (HTTP {code})'))
+        return res_json['file']['uri']
+
+    def run_local_ai_pipeline(self, video_path, api_key, provider, model_id):
+        data_dir = self.user_data_dir if hasattr(self, 'user_data_dir') else '.'
+        temp_audio = os.path.join(data_dir, f'_tmp_ai_audio_{int(time.time())}.mp3')
+        try:
+            _, _, dur = self.probe_local_video_info(video_path)
+            vid_name = os.path.basename(video_path)
+            srt_cues = self.parse_srt_file(self.local_srt_path)
+
+            if provider == 'Google Gemini':
+                if not FFMPEG_BIN:
+                    raise RuntimeError('FFmpeg dibutuhkan untuk mengekstrak audio video lokal.')
+
+                # Ekstrak audio mono 16kHz 24kbps (~180 KB per menit) agar cepat diunggah & ringan di RAM
+                cmd = [
+                    FFMPEG_BIN, '-y', '-threads', '2',
+                    '-i', video_path,
+                    '-vn', '-ac', '1', '-ar', '16000', '-b:a', '24k',
+                    temp_audio
+                ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode != 0 or not os.path.isfile(temp_audio):
+                    raise RuntimeError('Gagal mengekstrak trek audio dari video lokal.')
+
+                Clock.schedule_once(lambda dt: self.set_progress(45, 'Mengunggah audio ringan ke Gemini AI...'))
+                ydl_net = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'socket_timeout': 60})
+                file_uri = self.upload_audio_to_gemini_files(ydl_net, api_key, temp_audio)
+
+                Clock.schedule_once(lambda dt: self.set_progress(72, 'Gemini mendengarkan video & membuat klip + subtitle...'))
+                prompt = (
+                    f'Dengarkan audio dari video "{vid_name}" (durasi total {self.sec_to_mmss(dur)}) ini.\n'
+                    f'Tugasmu ada 2:\n'
+                    f'1. Temukan 4 potongan segmen terbaik (durasi masing-masing 25-75 detik, timestamp tidak melebihi {self.sec_to_mmss(dur)}) '
+                    f'berkategori "VIRAL" (hook emosional/menarik) dan "DAGING" (ilmu padat/praktis).\n'
+                    f'2. Buat transkrip subtitle lengkap dengan timestamp akurat untuk seluruh percakapan penting di video ini.\n'
+                    f'Balas HANYA JSON object valid tanpa markdown dengan format persis:\n'
+                    f'{{"clips": [{{"type": "VIRAL", "title": "Judul Singkat", "start": "MM:SS", "end": "MM:SS", "reason": "Alasan 1 kalimat"}}], '
+                    f'"subtitles": [{{"start": "MM:SS", "end": "MM:SS", "text": "Teks ucapan singkat"}}]}}'
+                )
+
+                candidates = [model_id] if model_id != 'Auto-Detect Model Aktif' else []
+                for fb in ['gemini-2.5-flash', 'gemini-3-flash-preview', 'gemini-2.0-flash']:
+                    if fb not in candidates:
+                        candidates.append(fb)
+
+                payload = {
+                    'contents': [{
+                        'parts': [
+                            {'file_data': {'mime_type': 'audio/mp3', 'file_uri': file_uri}},
+                            {'text': prompt}
+                        ]
+                    }],
+                    'generationConfig': {'temperature': 0.35}
+                }
+
+                raw_text = None
+                used_model = candidates[0]
+                last_err = 'Gagal memanggil Gemini.'
+                for m_name in candidates:
+                    endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}'
+                    code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers={'Content-Type': 'application/json'})
+                    if code == 200 and 'candidates' in res_json:
+                        raw_text = res_json['candidates'][0]['content']['parts'][0]['text'].strip()
+                        used_model = m_name
+                        break
+                    last_err = res_json.get('_http_error', f'HTTP {code}')
+                if not raw_text:
+                    raise RuntimeError(last_err)
+
+                raw_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_text, flags=re.MULTILINE).strip()
+                m_obj = re.search(r'\{.*\}', raw_text, flags=re.DOTALL)
+                if m_obj:
+                    raw_text = m_obj.group(0)
+                parsed_obj = json.loads(raw_text)
+                clips = parsed_obj.get('clips') or []
+                ai_subs = parsed_obj.get('subtitles') or []
+
+                generated_cues = []
+                for item in ai_subs:
+                    try:
+                        st = float(self.time_to_sec(str(item.get('start', '00:00'))))
+                        en = float(self.time_to_sec(str(item.get('end', '00:02'))))
+                        tx = str(item.get('text', '')).strip()
+                        if tx and en > st:
+                            generated_cues.append((st, en, tx))
+                    except Exception:
+                        pass
+
+                if generated_cues:
+                    self.cached_local_sub_cues = generated_cues
+                    self.cached_local_video_for_cues = video_path
+
+                if not clips:
+                    raise RuntimeError('AI tidak menemukan segmen klip pada video lokal.')
+
+                sub_count = len(generated_cues)
+                Clock.schedule_once(
+                    lambda dt: self.finish_ai_ui(
+                        clips,
+                        f'{provider} • {used_model} ({sub_count} baris subtitle AI siap)',
+                        True
+                    )
+                )
+            else:
+                # Provider non-Gemini (teks): gunakan SRT lokal jika ada, atau analisis berdasarkan nama & durasi
+                if not srt_cues:
+                    raise RuntimeError('Untuk video lokal tanpa file .srt, gunakan provider Google Gemini agar AI bisa mendengar audio video!')
+                transcript_lines = [f'[{self.sec_to_mmss(st)}] {tx}' for st, _, tx in srt_cues[:350]]
+                prompt = (
+                    f'Berikut transkrip subtitle dari video "{vid_name}" (durasi {self.sec_to_mmss(dur)}):\n\n'
+                    + '\n'.join(transcript_lines)
+                    + '\n\nTemukan 4 potongan segmen terbaik (25-75 detik) berkategori "VIRAL" dan "DAGING". '
+                    'Balas HANYA JSON array: [{"type": "VIRAL", "title": "Judul", "start": "MM:SS", "end": "MM:SS", "reason": "Alasan"}]'
+                )
+                raw_text, used_model = self.call_ai_provider(provider, model_id, api_key, prompt)
+                raw_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_text, flags=re.MULTILINE).strip()
+                m_arr = re.search(r'\[.*\]', raw_text, flags=re.DOTALL)
+                if m_arr:
+                    raw_text = m_arr.group(0)
+                clips = json.loads(raw_text)
+                Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}', True))
+
+        except Exception as e:
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
+            Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI Lokal: {err_clean}'))
+        finally:
+            if os.path.exists(temp_audio):
+                try:
+                    os.remove(temp_audio)
+                except Exception:
+                    pass
 
     def discover_gemini_models(self, ydl_net, api_key):
         list_url = f'https://generativelanguage.googleapis.com/v1beta/models?key={api_key}'
@@ -1178,7 +1628,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.2'
+            'User-Agent': 'YTClipperPro/2.3'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -1219,7 +1669,7 @@ class YTClipperProAI(App):
         self.is_busy = False
         self.btn_analyze_ai.disabled = False
         self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
-        self.btn_analyze_ai.text = 'ANALISIS MOMEN VIRAL & DAGING (AI)'
+        self.btn_analyze_ai.text = 'ANALISIS MOMEN VIRAL & SUBTITLE (AI)'
         self.progress_bar.value = 0
         self.update_status(msg, True)
 
@@ -1228,7 +1678,7 @@ class YTClipperProAI(App):
             self.is_busy = False
             self.btn_analyze_ai.disabled = False
             self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
-            self.btn_analyze_ai.text = 'ANALISIS ULANG MOMEN VIRAL & DAGING (AI)'
+            self.btn_analyze_ai.text = 'ANALISIS ULANG MOMEN VIRAL & SUBTITLE (AI)'
             self.progress_bar.value = 100
             extra_info = '' if has_full_subs else ' (Mode Chapters/Deskripsi)'
             self.update_status(f'Selesai ({model_id}){extra_info}! Pilih klip di bawah.', False, is_success=True)
@@ -1311,7 +1761,7 @@ class YTClipperProAI(App):
                 btn_edit.bind(on_press=lambda inst, s=c_start, e=c_end: self.send_to_manual(s, e))
 
                 btn_dl_clip = RoundedButton(
-                    text=f'UNDUH KLIP #{idx}',
+                    text=f'{"PROSES" if self.source_type == "local" else "UNDUH"} KLIP #{idx}',
                     font_size='10.5sp',
                     bold=True,
                     btn_color=(0.90, 0.15, 0.22, 1) if is_viral else (0.04, 0.60, 0.42, 1),
@@ -1349,9 +1799,9 @@ class YTClipperProAI(App):
                 pct_val = float(pct_str.replace('%', ''))
             except Exception:
                 pct_val = 25
-            Clock.schedule_once(lambda dt: self.set_progress(pct_val, f'Mengunduh: {pct_str} ({speed_str})'))
+            Clock.schedule_once(lambda dt: self.set_progress(pct_val, f'Mengunduh segmen: {pct_str} ({speed_str})'))
         elif d['status'] == 'finished':
-            Clock.schedule_once(lambda dt: self.set_progress(92, 'Menggabungkan & memotong media (FFmpeg)...'))
+            Clock.schedule_once(lambda dt: self.set_progress(92, 'Menggabungkan & memproses media (FFmpeg)...'))
 
     def set_progress(self, val, text):
         self.progress_bar.value = val
@@ -1366,13 +1816,7 @@ class YTClipperProAI(App):
     def trigger_download(self, start, end, prefix):
         if self.is_busy:
             return
-        url = self.url_input.text.strip()
-        if not url:
-            self.update_status('Masukkan tautan video YouTube dahulu!', True)
-            return
-        if not self.is_valid_youtube_url(url):
-            self.update_status('Tautan tidak valid! Gunakan link youtube.com atau youtu.be.', True)
-            return
+
         if (start and not end) or (not start and end):
             self.update_status('Isi kedua waktu (Mulai & Selesai) atau kosongkan.', True)
             return
@@ -1390,19 +1834,45 @@ class YTClipperProAI(App):
                 self.update_status('Format waktu salah! Gunakan MM:SS (contoh 01:25).', True)
                 return
 
-        self.is_busy = True
-        self.dl_btn.disabled = True
-        self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
-        self.dl_btn.text = 'SEDANG MEMPROSES...'
-        self.progress_bar.value = 10
-        self.update_status('Menghubungkan ke server YouTube...', False, is_live=True)
-
         wm_cfg = (
             self.selected_wm_mode,
             self.selected_wm_pos,
             self.wm_text_input.text.strip(),
             self.wm_logo_path
         )
+
+        if self.source_type == 'local':
+            if not self.local_video_path or not os.path.isfile(self.local_video_path):
+                self.update_status('Pilih file video lokal terlebih dahulu!', True)
+                return
+            self.is_busy = True
+            self.dl_btn.disabled = True
+            self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
+            self.dl_btn.text = 'SEDANG MEMPROSES VIDEO LOKAL...'
+            self.progress_bar.value = 15
+            self.update_status('Memproses video lokal via FFmpeg (hemat RAM)...', False, is_live=True)
+            threading.Thread(
+                target=self.run_local_video_edit,
+                args=(self.local_video_path, start, end, s_sec, e_sec, is_cutting, self.selected_format, self.selected_ratio, self.selected_sub_style, wm_cfg, prefix),
+                daemon=True
+            ).start()
+            return
+
+        url = self.url_input.text.strip()
+        if not url:
+            self.update_status('Masukkan tautan video YouTube dahulu!', True)
+            return
+        if not self.is_valid_youtube_url(url):
+            self.update_status('Tautan tidak valid! Gunakan link youtube.com atau youtu.be.', True)
+            return
+
+        self.is_busy = True
+        self.dl_btn.disabled = True
+        self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
+        self.dl_btn.text = 'SEDANG MEMPROSES...'
+        self.progress_bar.value = 10
+        self.update_status('Menghubungkan ke server YouTube (hemat kuota)...', False, is_live=True)
+
         threading.Thread(
             target=self.run_ytdlp,
             args=(url, start, end, s_sec, e_sec, is_cutting, self.selected_format, self.selected_ratio, self.selected_sub_style, wm_cfg, prefix),
@@ -1422,6 +1892,42 @@ class YTClipperProAI(App):
             self._ffmpeg_ass_supported = False
         return self._ffmpeg_ass_supported
 
+    def ffmpeg_has_drawtext(self):
+        if not FFMPEG_BIN:
+            return False
+        if self._ffmpeg_drawtext_supported is not None:
+            return self._ffmpeg_drawtext_supported
+        try:
+            proc = subprocess.run([FFMPEG_BIN, '-hide_banner', '-filters'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out = (proc.stdout + proc.stderr).decode('utf-8', errors='ignore')
+            self._ffmpeg_drawtext_supported = (' drawtext ' in out)
+        except Exception:
+            self._ffmpeg_drawtext_supported = False
+        return self._ffmpeg_drawtext_supported
+
+    def find_system_font(self):
+        font_candidates = [
+            '/system/fonts/Roboto-Bold.ttf',
+            '/system/fonts/Roboto-Regular.ttf',
+            '/system/fonts/NotoSans-Bold.ttf',
+            '/system/fonts/DroidSans-Bold.ttf',
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+            'C:/Windows/Fonts/arialbd.ttf',
+        ]
+        for fp in font_candidates:
+            if os.path.isfile(fp):
+                return fp
+        return None
+
+    def escape_drawtext_str(self, txt):
+        s = txt.replace('\\', '\\\\')
+        s = s.replace(':', '\\:')
+        s = s.replace("'", "\\'")
+        s = s.replace('%', '\\%')
+        s = s.replace(',', '\\,')
+        s = s.replace('[', '\\[').replace(']', '\\]')
+        return s
+
     def run_ffmpeg_encode(self, in_args, filter_args, map_args, final_path):
         if not FFMPEG_BIN:
             return False, 'Binary FFmpeg tidak tersedia di perangkat.'
@@ -1433,6 +1939,7 @@ class YTClipperProAI(App):
         for v_opts in encoder_profiles:
             cmd = [
                 FFMPEG_BIN, '-y',
+                '-threads', '2',
                 *in_args,
                 *filter_args,
                 *map_args,
@@ -1500,6 +2007,68 @@ class YTClipperProAI(App):
 
         return final_cues
 
+    def generate_local_subtitles_via_gemini(self, video_path, api_key, model_id, s_sec=0, e_sec=None):
+        if not api_key or not FFMPEG_BIN:
+            return []
+        data_dir = self.user_data_dir if hasattr(self, 'user_data_dir') else '.'
+        temp_audio = os.path.join(data_dir, f'_tmp_sub_audio_{int(time.time())}.mp3')
+        try:
+            trim_in = ['-ss', str(s_sec), '-t', str(max(1, e_sec - s_sec))] if (e_sec is not None and e_sec > s_sec) else []
+            cmd = [
+                FFMPEG_BIN, '-y', '-threads', '2',
+                *trim_in,
+                '-i', video_path,
+                '-vn', '-ac', '1', '-ar', '16000', '-b:a', '24k',
+                temp_audio
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc.returncode != 0 or not os.path.isfile(temp_audio):
+                return []
+
+            ydl_net = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'socket_timeout': 50})
+            file_uri = self.upload_audio_to_gemini_files(ydl_net, api_key, temp_audio)
+            prompt = (
+                'Transkripsikan ucapan pada audio ini menjadi subtitle singkat (maksimal 5-6 kata per baris) dengan timestamp detik relatif mulai dari 0.0. '
+                'Balas HANYA JSON array valid tanpa markdown dengan format: '
+                '[{"start": 0.0, "end": 2.4, "text": "Teks subtitle"}]'
+            )
+            m_name = model_id if ('gemini' in model_id.lower()) else 'gemini-2.5-flash'
+            endpoint = f'https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}'
+            payload = {
+                'contents': [{
+                    'parts': [
+                        {'file_data': {'mime_type': 'audio/mp3', 'file_uri': file_uri}},
+                        {'text': prompt}
+                    ]
+                }],
+                'generationConfig': {'temperature': 0.2}
+            }
+            code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers={'Content-Type': 'application/json'})
+            if code != 200 or 'candidates' not in res_json:
+                return []
+            raw = res_json['candidates'][0]['content']['parts'][0]['text'].strip()
+            raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.MULTILINE).strip()
+            m_arr = re.search(r'\[.*\]', raw, flags=re.DOTALL)
+            if m_arr:
+                raw = m_arr.group(0)
+            arr = json.loads(raw)
+            cues = []
+            for item in arr:
+                st = float(item.get('start', 0))
+                en = float(item.get('end', st + 1.5))
+                tx = str(item.get('text', '')).strip()
+                if tx and en > st:
+                    cues.append((round(st, 2), round(en, 2), tx))
+            return cues
+        except Exception:
+            return []
+        finally:
+            if os.path.exists(temp_audio):
+                try:
+                    os.remove(temp_audio)
+                except Exception:
+                    pass
+
     def fmt_srt_time(self, sec):
         ms = int(round((sec - int(sec)) * 1000))
         total = int(sec)
@@ -1542,6 +2111,29 @@ class YTClipperProAI(App):
         with open(ass_path, 'w', encoding='utf-8') as f:
             f.write(header + '\n'.join(events_lines) + '\n')
 
+    def build_drawtext_subtitle_chain(self, cues, style_key, width, height):
+        font_path = self.find_system_font()
+        font_opt = f"fontfile='{font_path.replace(':', '\\:')}':" if font_path else ''
+        fsize = max(22, int(min(width, height) * 0.048))
+        y_expr = f'h*0.78-th/2'
+
+        style_params = {
+            'viral_yellow': ("fontcolor=0xFFE60D:borderw=4:bordercolor=black", True),
+            'clean_white': ("fontcolor=white:borderw=3:bordercolor=0x101015", False),
+            'box_dark': ("fontcolor=white:box=1:boxcolor=black@0.78:boxborderw=14:borderw=0", False),
+            'neon_cyber': ("fontcolor=0x5CEBF5:borderw=4:bordercolor=0x8B3DFF", True),
+        }
+        s_opts, upper = style_params.get(style_key, style_params['clean_white'])
+        filters = []
+        for st, en, txt in cues[:45]:
+            disp = txt.upper() if upper else txt
+            esc = self.escape_drawtext_str(disp)
+            filters.append(
+                f"drawtext={font_opt}text='{esc}':fontsize={fsize}:{s_opts}:"
+                f"x=(w-text_w)/2:y={y_expr}:enable='between(t,{st},{en})'"
+            )
+        return ','.join(filters)
+
     def _create_safe_core_label(self, text, font_size, fg_col, out_col, max_w=None):
         kwargs = {'text': text, 'font_size': font_size, 'bold': True, 'color': fg_col, 'halign': 'center'}
         if max_w is not None:
@@ -1556,38 +2148,6 @@ class YTClipperProAI(App):
         lbl = CoreLabel(**kwargs)
         lbl.refresh()
         return lbl
-
-    def render_subtitle_pngs(self, cues, style_key, width, height, temp_dir, temp_tag):
-        done_evt = threading.Event()
-        rendered = []
-        style_cfg = {
-            'viral_yellow': ((1.0, 0.90, 0.05, 1.0), (0.0, 0.0, 0.0, 1.0), True),
-            'clean_white': ((1.0, 1.0, 1.0, 1.0), (0.06, 0.06, 0.08, 1.0), False),
-            'box_dark': ((1.0, 1.0, 1.0, 1.0), (0.0, 0.0, 0.0, 0.9), False),
-            'neon_cyber': ((0.36, 0.92, 0.96, 1.0), (0.55, 0.24, 1.0, 1.0), True),
-        }
-        fg_col, out_col, upper = style_cfg.get(style_key, style_cfg['clean_white'])
-        fsize = max(24, int(min(width, height) * 0.052))
-        max_w = int(width * 0.84)
-
-        def _render_on_main(dt):
-            try:
-                for idx, (st, en, txt) in enumerate(cues):
-                    disp = txt.upper() if upper else txt
-                    png_path = os.path.join(temp_dir, f'{temp_tag}sub_{idx}.png')
-                    lbl = self._create_safe_core_label(disp, fsize, fg_col, out_col, max_w=max_w)
-                    if lbl.texture:
-                        lbl.texture.save(png_path, flipped=False)
-                        pw, ph = lbl.texture.size
-                        rendered.append((st, en, png_path, pw, ph))
-            except Exception:
-                pass
-            finally:
-                done_evt.set()
-
-        Clock.schedule_once(_render_on_main)
-        done_evt.wait(timeout=20.0)
-        return rendered
 
     def render_watermark_png(self, wm_text, width, height, temp_dir, temp_tag):
         done_evt = threading.Event()
@@ -1625,6 +2185,23 @@ class YTClipperProAI(App):
         next_idx = sum(1 for a in in_args if a == '-i')
 
         if wm_mode == 'text' and wm_text:
+            # Gunakan drawtext jika tersedia (0 file ekstra), jika tidak fallback ke 1 PNG kecil
+            if self.ffmpeg_has_drawtext():
+                font_path = self.find_system_font()
+                font_opt = f"fontfile='{font_path.replace(':', '\\:')}':" if font_path else ''
+                fsize = max(18, int(min(out_w, out_h) * 0.034))
+                pos_dt = {
+                    'top_left': 'x=24:y=24',
+                    'top_right': 'x=w-text_w-24:y=24',
+                    'bottom_left': 'x=24:y=h-text_h-24',
+                    'center': 'x=(w-text_w)/2:y=(h-text_h)/2',
+                }.get(wm_pos, 'x=w-text_w-24:y=24')
+                esc = self.escape_drawtext_str(wm_text)
+                fc_parts.append(
+                    f"[{last_v}]drawtext={font_opt}text='{esc}':fontsize={fsize}:fontcolor=white@0.88:borderw=2:bordercolor=black@0.85:{pos_dt}[vwm]"
+                )
+                return 'vwm'
+
             wm_png = self.render_watermark_png(wm_text, out_w, out_h, temp_dir, temp_tag)
             if wm_png and os.path.exists(wm_png):
                 in_args.extend(['-i', wm_png])
@@ -1675,6 +2252,7 @@ class YTClipperProAI(App):
 
         has_cues = (sub_style != 'none') and bool(cues)
 
+        # Prioritas 1: Filter ASS native FFmpeg (paling ringan & rapi)
         if has_cues and self.ffmpeg_has_ass():
             ass_path = os.path.join(temp_dir, f'{temp_tag}burn.ass')
             self.write_ass_file(cues, ass_path, sub_style, out_w, out_h)
@@ -1691,30 +2269,13 @@ class YTClipperProAI(App):
             if ok:
                 return f'{out_w}x{out_h} MP4'
 
-        if has_cues:
-            png_cues = self.render_subtitle_pngs(cues[:25], sub_style, out_w, out_h, temp_dir, temp_tag)
-            if png_cues:
+        # Prioritas 2: Filter drawtext native FFmpeg (0 gambar PNG, anti-OOM / anti-force close!)
+        if has_cues and self.ffmpeg_has_drawtext():
+            dt_chain = self.build_drawtext_subtitle_chain(cues, sub_style, out_w, out_h)
+            if dt_chain:
                 in_args = [*trim_args, '-i', downloaded_file]
-                fc_parts = [f'{base_chain}[v0]']
-                last_v = 'v0'
-                y_pos = int(out_h * 0.78)
-                for idx, (st, en, png_p, pw, ph) in enumerate(png_cues):
-                    in_args.extend(['-i', png_p])
-                    inp_idx = idx + 1
-                    nxt_v = f'v{inp_idx}'
-                    if sub_style == 'box_dark':
-                        bx_v = f'bx{inp_idx}'
-                        fc_parts.append(
-                            f"[{last_v}]drawbox=x=(iw-{pw})/2-16:y={y_pos}-{ph}//2-10:w={pw}+32:h={ph}+20:"
-                            f"color=black@0.75:t=fill:enable='between(t,{st},{en})'[{bx_v}]"
-                        )
-                        last_v = bx_v
-                    fc_parts.append(
-                        f"[{last_v}][{inp_idx}:v]overlay=x=(W-w)/2:y={y_pos}-h/2:enable='between(t,{st},{en})'[{nxt_v}]"
-                    )
-                    last_v = nxt_v
-
-                final_v = self.append_watermark_filter(in_args, fc_parts, last_v, wm_cfg, out_w, out_h, temp_dir, temp_tag)
+                fc_parts = [f'{base_chain},{dt_chain}[vsub]']
+                final_v = self.append_watermark_filter(in_args, fc_parts, 'vsub', wm_cfg, out_w, out_h, temp_dir, temp_tag)
                 ok, _ = self.run_ffmpeg_encode(
                     in_args,
                     ['-filter_complex', ';'.join(fc_parts)],
@@ -1724,6 +2285,7 @@ class YTClipperProAI(App):
                 if ok:
                     return f'{out_w}x{out_h} MP4'
 
+        # Fallback aman tanpa menumpuk puluhan PNG di RAM Android
         in_args = [*trim_args, '-i', downloaded_file]
         fc_parts = [f'{base_chain}[vbase]']
         final_v = self.append_watermark_filter(in_args, fc_parts, 'vbase', wm_cfg, out_w, out_h, temp_dir, temp_tag)
@@ -1736,6 +2298,111 @@ class YTClipperProAI(App):
         if not ok:
             raise RuntimeError(f'Render FFmpeg gagal: {err_detail[:75]}')
         return f'{out_w}x{out_h} MP4'
+
+    def run_local_video_edit(self, video_path, start, end, s_sec, e_sec, is_cutting, fmt, ratio, sub_style, wm_cfg, prefix):
+        base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
+        os.makedirs(base_dir, exist_ok=True)
+        temp_tag = f'_tmp_{int(time.time())}_'
+
+        try:
+            if not FFMPEG_BIN:
+                raise RuntimeError('FFmpeg tidak tersedia untuk memproses video lokal.')
+
+            src_w, src_h, _ = self.probe_local_video_info(video_path)
+            base_title = os.path.splitext(os.path.basename(video_path))[0]
+            cut_suffix = f'_{start.replace(":", "")}-{end.replace(":", "")}' if is_cutting else ''
+            wm_mode, _, wm_text, wm_logo_path = wm_cfg
+            has_wm = (wm_mode == 'text' and bool(wm_text)) or (wm_mode == 'logo' and bool(wm_logo_path) and os.path.isfile(wm_logo_path))
+
+            sub_cues = []
+            if sub_style != 'none' and fmt != 'm4a':
+                if self.local_srt_path and os.path.isfile(self.local_srt_path):
+                    self.log_to_ui('Membaca subtitle dari file .srt lokal...')
+                    sub_cues = self.parse_srt_file(self.local_srt_path, s_sec if is_cutting else 0, e_sec if is_cutting else None)
+                elif self.cached_local_video_for_cues == video_path and self.cached_local_sub_cues:
+                    self.log_to_ui('Menggunakan subtitle hasil analisis AI...')
+                    for st, en, tx in self.cached_local_sub_cues:
+                        if is_cutting:
+                            if en <= s_sec or st >= e_sec:
+                                continue
+                            st = max(0.0, st - s_sec)
+                            en = min(float(e_sec - s_sec), en - s_sec)
+                        if en - st >= 0.2:
+                            sub_cues.append((round(st, 2), round(en, 2), tx))
+                else:
+                    api_key = self.api_key_input.text.strip()
+                    if api_key:
+                        self.log_to_ui('Membuat subtitle otomatis via Gemini AI...')
+                        sub_cues = self.generate_local_subtitles_via_gemini(
+                            video_path, api_key, self.get_active_model(),
+                            s_sec if is_cutting else 0,
+                            e_sec if is_cutting else None
+                        )
+                    else:
+                        self.log_to_ui('Tanpa file .srt & API Key kosong, memproses tanpa subtitle...')
+
+            Clock.schedule_once(lambda dt: self.set_progress(45, 'Merender potongan & efek video lokal...'))
+
+            if fmt == 'm4a':
+                desired_name = f'{prefix}{base_title} [M4A]{cut_suffix}.m4a'
+                final_path = self.make_unique_path(base_dir, desired_name)
+                trim_args = ['-ss', str(s_sec), '-t', str(max(1, e_sec - s_sec))] if is_cutting else []
+                cmd = [FFMPEG_BIN, '-y', '-threads', '2', *trim_args, '-i', video_path, '-vn', '-c:a', 'aac', '-b:a', '192k', final_path]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode != 0 or not os.path.exists(final_path):
+                    raise RuntimeError('Gagal mengekstrak audio M4A dari video lokal.')
+                if sub_cues:
+                    self.write_srt_file(sub_cues, os.path.splitext(final_path)[0] + '.srt')
+                saved_name = os.path.basename(final_path)
+                Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai (Audio M4A): {saved_name[:34]}', False, 100))
+                return
+
+            res_tag = f'[{fmt.upper()}]'
+            ratio_tag = '' if ratio == 'asli' else f' [{ratio.replace(":", "x").upper()}]'
+            sub_tag = ' [SUB]' if sub_cues else ''
+            wm_tag = ' [WM]' if has_wm else ''
+
+            if ratio == 'asli' and not sub_cues and not has_wm and is_cutting:
+                # Stream copy ultra cepat tanpa re-encode jika hanya potong durasi asli
+                desired_name = f'{prefix}{base_title} [CLIP]{cut_suffix}.mp4'
+                final_path = self.make_unique_path(base_dir, desired_name)
+                cmd = [
+                    FFMPEG_BIN, '-y',
+                    '-ss', str(s_sec),
+                    '-t', str(max(1, e_sec - s_sec)),
+                    '-i', video_path,
+                    '-c', 'copy',
+                    '-avoid_negative_ts', 'make_zero',
+                    final_path
+                ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode == 0 and os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
+                    saved_name = os.path.basename(final_path)
+                    Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai potong cepat: {saved_name[:34]}', False, 100))
+                    return
+
+            desired_name = f'{prefix}{base_title} {res_tag}{ratio_tag}{sub_tag}{wm_tag}{cut_suffix}.mp4'
+            final_path = self.make_unique_path(base_dir, desired_name)
+            actual_res = self.process_video_with_effects(
+                video_path, final_path, fmt, ratio, sub_style, sub_cues, wm_cfg,
+                is_cutting, s_sec, e_sec, src_w, src_h, base_dir, temp_tag
+            )
+            if sub_cues:
+                self.write_srt_file(sub_cues, os.path.splitext(final_path)[0] + '.srt')
+
+            saved_name = os.path.basename(final_path)
+            no_sub_note = ' (Tanpa subtitle)' if (sub_style != 'none' and not sub_cues) else ''
+            Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({actual_res}){no_sub_note}: {saved_name[:32]}', False, 100))
+        except Exception as e:
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
+            Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal Video Lokal: {err_clean}', True, 0))
+        finally:
+            for f in os.listdir(base_dir):
+                if f.startswith(temp_tag):
+                    try:
+                        os.remove(os.path.join(base_dir, f))
+                    except Exception:
+                        pass
 
     def run_ytdlp(self, url, start, end, s_sec, e_sec, is_cutting, fmt, ratio, sub_style, wm_cfg, prefix):
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
@@ -1761,28 +2428,27 @@ class YTClipperProAI(App):
                 self.log_to_ui('Video tanpa subtitle, mengunduh video tanpa teks...')
 
         if fmt == 'm4a':
-            fmt_str = 'bestaudio[ext=m4a]/bestaudio/best'
+            fmt_str = 'ba[ext=m4a]/ba/b'
             fmt_sort = ['acodec:m4a', 'abr']
         else:
             target_res = '1080' if fmt == '1080p' else ('480' if fmt == '480p' else '720')
-            # Jika FFmpeg tersedia, bisa gabung bestvideo+bestaudio; jika tidak, pakai single-stream MP4 agar langsung jadi!
             if FFMPEG_BIN:
-                fmt_str = 'bestvideo+bestaudio/best[ext=mp4]/best'
+                fmt_str = 'bv*+ba/b'
             else:
-                fmt_str = 'best[ext=mp4]/best'
+                fmt_str = 'b[ext=mp4]/b'
             fmt_sort = [f'res:{target_res}', 'vcodec:h264', 'acodec:m4a', 'ext:mp4:m4a']
 
         client_profiles = [
-            ['visionos', 'ios_producer'],
-            None,
-            ['tv_embedded', 'mweb'],
-            ['android', 'web']
+            ['tv_embedded', 'android', 'ios'],
+            ['visionos', 'mweb'],
+            None
         ]
 
         downloaded_file = None
         src_w, src_h = 0, 0
         actual_res_label = 'Audio M4A' if fmt == 'm4a' else fmt.upper()
         last_error = None
+        already_cut_by_ydl = False
 
         for idx, clients in enumerate(client_profiles):
             ydl_opts = {
@@ -1801,6 +2467,10 @@ class YTClipperProAI(App):
                 ydl_opts['ffmpeg_location'] = FFMPEG_BIN
                 if fmt != 'm4a':
                     ydl_opts['merge_output_format'] = 'mp4'
+                # HEMAT KUOTA: Unduh HANYA segmen menit yang dipilih saja!
+                if is_cutting:
+                    ydl_opts['download_ranges'] = download_range_func(None, [(s_sec, e_sec)])
+                    ydl_opts['force_keyframes_at_cuts'] = True
             if clients is not None:
                 ydl_opts['extractor_args'] = {'youtube': {'player_client': clients}}
 
@@ -1817,6 +2487,8 @@ class YTClipperProAI(App):
                     downloaded_file = ydl.prepare_filename(info)
                     if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
                         downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
+                if FFMPEG_BIN and is_cutting:
+                    already_cut_by_ydl = True
                 last_error = None
                 break
             except Exception as e:
@@ -1845,6 +2517,7 @@ class YTClipperProAI(App):
                 raw_name = raw_name[len(temp_tag):]
             base_title = os.path.splitext(raw_name)[0]
             cut_suffix = f'_{start.replace(":", "")}-{end.replace(":", "")}' if is_cutting else ''
+            need_ffmpeg_trim = is_cutting and not already_cut_by_ydl
 
             if fmt == 'm4a':
                 self.log_to_ui('Mengonversi ke audio murni M4A...')
@@ -1852,7 +2525,7 @@ class YTClipperProAI(App):
                 final_path = self.make_unique_path(base_dir, desired_name)
 
                 if FFMPEG_BIN:
-                    trim_args = ['-ss', str(s_sec), '-to', str(e_sec)] if is_cutting else []
+                    trim_args = ['-ss', str(s_sec), '-to', str(e_sec)] if need_ffmpeg_trim else []
                     is_already_m4a = downloaded_file.lower().endswith('.m4a')
                     audio_codec_args = ['-c:a', 'copy'] if is_already_m4a else ['-c:a', 'aac', '-b:a', '192k']
 
@@ -1876,25 +2549,24 @@ class YTClipperProAI(App):
                 try:
                     actual_res_label = self.process_video_with_effects(
                         downloaded_file, final_path, fmt, ratio, sub_style, sub_cues, wm_cfg,
-                        is_cutting, s_sec, e_sec, src_w, src_h, base_dir, temp_tag
+                        need_ffmpeg_trim, s_sec, e_sec, src_w, src_h, base_dir, temp_tag
                     )
                 except Exception as render_err:
-                    # ANTI-BUANG KUOTA: Selamatkan file video hasil unduhan jika FFmpeg gagal!
                     actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
-                    rescue_name = f'{prefix}{base_title} {res_tag} [RAW]{actual_ext}'
+                    rescue_name = f'{prefix}{base_title} {res_tag}{cut_suffix} [RAW]{actual_ext}'
                     final_path = self.make_unique_path(base_dir, rescue_name)
                     shutil.move(downloaded_file, final_path)
                     saved_name = os.path.basename(final_path)
                     Clock.schedule_once(
                         lambda dt: self.finish_ui(
-                            f'Video asli diselamatkan ({saved_name[:28]}), efek dilewati: {str(render_err)[:45]}',
+                            f'Klip mentah disimpan ({saved_name[:28]}), efek dilewati: {str(render_err)[:42]}',
                             False,
                             100
                         )
                     )
                     return
 
-            elif is_cutting:
+            elif need_ffmpeg_trim:
                 self.log_to_ui(f'Memotong klip lokal {start} - {end}...')
                 actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
                 desired_name = f'{prefix}{base_title} {res_tag}{cut_suffix}{actual_ext}'
@@ -1917,7 +2589,7 @@ class YTClipperProAI(App):
                     shutil.move(downloaded_file, final_path)
             else:
                 actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
-                desired_name = f'{prefix}{base_title} {res_tag}{actual_ext}'
+                desired_name = f'{prefix}{base_title} {res_tag}{cut_suffix}{actual_ext}'
                 final_path = self.make_unique_path(base_dir, desired_name)
                 shutil.move(downloaded_file, final_path)
 
@@ -1950,7 +2622,7 @@ class YTClipperProAI(App):
         self.is_busy = False
         self.dl_btn.disabled = False
         self.dl_btn.set_color((0.90, 0.15, 0.22, 1))
-        self.dl_btn.text = 'MULAI UNDUH SEKARANG'
+        self.dl_btn.text = 'PROSES & POTONG VIDEO LOKAL' if self.source_type == 'local' else 'MULAI UNDUH SEKARANG'
         self.progress_bar.value = prog_val
         self.update_status(msg, is_error, is_success=not is_error)
 
