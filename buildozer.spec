@@ -3,8 +3,8 @@ title = YT Clipper Pro AI
 package.name = ytclipperpro
 package.domain = org.alpispiu
 source.dir = .
-source.include_exts = py,png,jpg,jpeg,kv,atlas,json,bin
-version = 2.4
+source.include_exts = py,png,jpg,jpeg,kv,atlas,json
+version = 2.5
 requirements = python3,kivy==2.3.0,yt-dlp,openssl,certifi
 orientation = portrait
 fullscreen = 0
@@ -16,6 +16,7 @@ android.ndk = 25b
 android.build_tools = 34.0.0
 android.accept_sdk_license = True
 android.archs = arm64-v8a
+android.add_libs_arm64_v8a = libs/arm64-v8a/libffmpeg.so
 android.allow_backup = True
 p4a.branch = release-2024.01.21
 
