@@ -27,14 +27,61 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake gettext aidl
+          sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake gettext aidl file binutils-aarch64-linux-gnu
 
-      - name: Bundle Static Android ARM64 FFmpeg into Native Libs
+      # FIX (akar masalah 'ffmpeg is not installed'):
+      # DULU: workflow download ffmpeg-linux-arm64 (binary LINUX) dari
+      # eugeneware, lalu dinamai libffmpeg.so. Binary Linux tidak bisa
+      # dieksekusi di Android, jadi yt-dlp abort dan render force close.
+      # SEKARANG: build FFmpeg DARI SOURCE dengan Android NDK (clang
+      # aarch64-linux-android, API 24). Hasilnya ELF AArch64 Android,
+      # bukan Linux x86_64. Build ini minimal (tanpa libx264/libass):
+      # encode pakai mpeg4 + aac bawaan FFmpeg, filter scale/crop/
+      # boxblur/overlay tetap jalan untuk 9:16. Subtitle ASS/drawtext
+      # butuh libass/freetype — kalau tidak ada, main.py akan fallback
+      # ke render tanpa subtitle, bukan crash.
+      # Kalau step ini GAGAL, CI harus gagal — jangan lanjut build APK
+      # tanpa FFmpeg yang valid.
+      - name: Build Android ARM64 FFmpeg from source (NDK)
         run: |
-          mkdir -p libs/arm64-v8a
-          wget -q https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-arm64 -O libs/arm64-v8a/libffmpeg.so
-          chmod +x libs/arm64-v8a/libffmpeg.so
-          ls -lh libs/arm64-v8a/libffmpeg.so
+          set -e
+          mkdir -p assets
+          cd /tmp
+          wget -q https://dl.google.com/android/repository/android-ndk-r25b-linux.zip -O ndk.zip
+          unzip -q ndk.zip
+          export NDK=/tmp/android-ndk-r25b
+          export TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64
+          export TARGET=aarch64-linux-android
+          export API=24
+          wget -q https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -O ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          cd ffmpeg-7.1.1
+          ./configure \
+            --target-os=android \
+            --arch=aarch64 --cpu=armv8-a \
+            --enable-cross-compile \
+            --cross-prefix=$TOOLCHAIN/bin/llvm- \
+            --cc=$TOOLCHAIN/bin/$TARGET$API-clang \
+            --cxx=$TOOLCHAIN/bin/$TARGET$API-clang++ \
+            --sysroot=$TOOLCHAIN/sysroot \
+            --extra-cflags="-Os -fPIC" \
+            --disable-doc --disable-debug --disable-ffplay \
+            --disable-avdevice --disable-postproc \
+            --enable-static --disable-shared \
+            --enable-encoder=mpeg4,aac \
+            --enable-decoder=h264,aac,mp3,mp4 \
+            --enable-filter=scale,crop,boxblur,overlay,format,setsar,fps \
+            --enable-demuxer=mp4,mov,matroska \
+            --enable-muxer=mp4,mp3 \
+            --disable-network
+          make -j$(nproc)
+          cp ffmpeg $GITHUB_WORKSPACE/assets/ffmpeg
+          chmod +x $GITHUB_WORKSPACE/assets/ffmpeg
+          ls -lh $GITHUB_WORKSPACE/assets/ffmpeg
+          file $GITHUB_WORKSPACE/assets/ffmpeg
+          # Verifikasi keras: harus ELF AArch64, BUKAN x86-64 / Linux.
+          file $GITHUB_WORKSPACE/assets/ffmpeg | grep -q "ARM aarch64" || (echo "FFmpeg bukan binary Android arm64!" && exit 1)
+          test $(stat -c%s $GITHUB_WORKSPACE/assets/ffmpeg) -gt 5000000 || (echo "FFmpeg terlalu kecil, build gagal!" && exit 1)
 
       - name: Install Buildozer & Cython
         run: |
@@ -57,11 +104,11 @@ jobs:
         run: |
           yes | buildozer -v android debug
 
-      - name: Verify INTERNET Permission & FFmpeg Native Lib Inside APK
+      - name: Verify INTERNET Permission & FFmpeg Android Binary Inside APK
         run: |
           APK_FILE=$(ls bin/*.apk | head -n 1)
           echo "Memeriksa isi $APK_FILE..."
-          unzip -l "$APK_FILE" | grep "libffmpeg.so"
+          unzip -l "$APK_FILE" | grep -E "assets/ffmpeg|ffmpeg"
           AAPT_BIN=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name aapt | head -n 1)
           if [ -n "$AAPT_BIN" ]; then
             "$AAPT_BIN" dump permissions "$APK_FILE" | grep -q "android.permission.INTERNET"
