@@ -2,7 +2,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import threading
@@ -39,29 +38,10 @@ def get_android_exec_dir():
 
 
 def resolve_ffmpeg_binary():
-    app_dir = os.path.dirname(os.path.abspath(__file__))
     exec_dir = get_android_exec_dir()
-    target_ffmpeg = os.path.join(exec_dir, 'ffmpeg')
+    symlink_ffmpeg = os.path.join(exec_dir, 'ffmpeg')
 
-    bundled_sources = [
-        os.path.join(app_dir, 'ffmpeg_arm64.bin'),
-        os.path.join(app_dir, 'bin', 'ffmpeg'),
-        os.path.join(app_dir, 'ffmpeg'),
-        '/data/data/org.alpispiu.ytclipperpro/files/app/ffmpeg_arm64.bin',
-    ]
-
-    for src in bundled_sources:
-        if os.path.isfile(src) and os.path.getsize(src) > 1000000:
-            try:
-                if not os.path.isfile(target_ffmpeg) or os.path.getsize(target_ffmpeg) != os.path.getsize(src):
-                    shutil.copy2(src, target_ffmpeg)
-                os.chmod(target_ffmpeg, 0o755)
-                if os.access(target_ffmpeg, os.X_OK):
-                    os.environ['PATH'] = exec_dir + os.pathsep + os.environ.get('PATH', '')
-                    return target_ffmpeg
-            except Exception:
-                pass
-
+    # 1. Android SELinux-safe path: nativeLibraryDir/libffmpeg.so -> symlink named 'ffmpeg'
     try:
         from jnius import autoclass
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
@@ -71,11 +51,36 @@ def resolve_ffmpeg_binary():
             if native_dir:
                 for n_name in ('libffmpeg.so', 'ffmpeg'):
                     cand = os.path.join(native_dir, n_name)
-                    if os.path.isfile(cand):
-                        os.environ['PATH'] = native_dir + os.pathsep + os.environ.get('PATH', '')
-                        return cand
+                    if os.path.isfile(cand) and os.path.getsize(cand) > 1000000:
+                        try:
+                            if os.path.lexists(symlink_ffmpeg):
+                                os.remove(symlink_ffmpeg)
+                            os.symlink(cand, symlink_ffmpeg)
+                            os.environ['PATH'] = exec_dir + os.pathsep + native_dir + os.pathsep + os.environ.get('PATH', '')
+                            return symlink_ffmpeg
+                        except Exception:
+                            os.environ['PATH'] = native_dir + os.pathsep + os.environ.get('PATH', '')
+                            return cand
     except Exception:
         pass
+
+    # 2. Desktop / Fallback paths
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    for src in (
+        os.path.join(app_dir, 'ffmpeg_arm64.bin'),
+        os.path.join(app_dir, 'bin', 'ffmpeg'),
+        os.path.join(app_dir, 'ffmpeg'),
+    ):
+        if os.path.isfile(src) and os.path.getsize(src) > 1000000:
+            try:
+                if not os.path.isfile(symlink_ffmpeg) or os.path.getsize(symlink_ffmpeg) != os.path.getsize(src):
+                    shutil.copy2(src, symlink_ffmpeg)
+                os.chmod(symlink_ffmpeg, 0o755)
+                if os.access(symlink_ffmpeg, os.X_OK):
+                    os.environ['PATH'] = exec_dir + os.pathsep + os.environ.get('PATH', '')
+                    return symlink_ffmpeg
+            except Exception:
+                pass
 
     try:
         import imageio_ffmpeg
@@ -729,6 +734,11 @@ class YTClipperProAI(App):
         return root
 
     def on_start(self):
+        global FFMPEG_BIN
+        if not FFMPEG_BIN:
+            FFMPEG_BIN = resolve_ffmpeg_binary()
+            if FFMPEG_BIN:
+                self.update_status('Siap (FFmpeg Aktif). Hasil di Download/YTClipper.', False, is_success=True)
         if platform == 'android':
             Clock.schedule_once(lambda dt: self.request_android_permissions(), 0.5)
 
@@ -1656,7 +1666,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.4'
+            'User-Agent': 'YTClipperPro/2.5'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -2441,6 +2451,10 @@ class YTClipperProAI(App):
                         pass
 
     def run_ytdlp(self, url, start, end, s_sec, e_sec, is_cutting, fmt, ratio, sub_style, wm_cfg, prefix):
+        global FFMPEG_BIN
+        if not FFMPEG_BIN:
+            FFMPEG_BIN = resolve_ffmpeg_binary()
+
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
 
