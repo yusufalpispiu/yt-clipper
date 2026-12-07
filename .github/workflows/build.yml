@@ -46,6 +46,11 @@ jobs:
           yes | "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
           "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-33" "build-tools;34.0.0"
 
+      - name: Pin Python 3.11.6 in buildozer.spec
+        run: |
+          sed -i 's/^requirements = .*/requirements = python3==3.11.6,hostpython3==3.11.6,kivy==2.3.0,yt-dlp,ffmpeg,openssl,certifi/' buildozer.spec
+          grep "^requirements =" buildozer.spec
+
       - name: Build Debug APK
         run: |
           yes | buildozer -v android debug
@@ -65,3 +70,4 @@ jobs:
         with:
           name: YT-Clipper-Pro-AI-APK
           path: bin/*.apk
+          
