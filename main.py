@@ -29,7 +29,7 @@ _dns_lock = threading.Lock()
 
 
 def _bind_android_internet_network():
-    """Mengikat proses native Python ke jaringan internet aktif pada Android."""
+    """Hanya mengikat jaringan jika active network kosong, dan wajib tidak dibatasi operator (NOT_RESTRICTED)."""
     try:
         from jnius import autoclass
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
@@ -41,20 +41,22 @@ def _bind_android_internet_network():
         if cm is None:
             return False
 
-        chosen_net = None
-        try:
-            all_nets = cm.getAllNetworks()
-            for net in all_nets:
-                caps = cm.getNetworkCapabilities(net)
-                if caps is not None and caps.hasCapability(12):  # NET_CAPABILITY_INTERNET
-                    chosen_net = net
-                    if caps.hasCapability(16):  # NET_CAPABILITY_VALIDATED
-                        break
-        except Exception:
-            chosen_net = None
+        # Jika sistem Android sudah punya jaringan aktif default, jangan ditimpa
+        if cm.getActiveNetwork() is not None:
+            return True
 
-        if chosen_net is None:
-            chosen_net = cm.getActiveNetwork()
+        chosen_net = None
+        all_nets = cm.getAllNetworks()
+        for net in all_nets:
+            caps = cm.getNetworkCapabilities(net)
+            if caps is None:
+                continue
+            has_internet = caps.hasCapability(12)       # NET_CAPABILITY_INTERNET
+            not_restricted = caps.hasCapability(13)     # NET_CAPABILITY_NOT_RESTRICTED (hindari jalur IMS/VoLTE)
+            is_validated = caps.hasCapability(16)       # NET_CAPABILITY_VALIDATED
+            if has_internet and not_restricted and is_validated:
+                chosen_net = net
+                break
 
         if chosen_net is not None:
             cm.bindProcessToNetwork(chosen_net)
@@ -850,7 +852,7 @@ class YTClipperProAI(App):
             font_size='11.5sp',
             color=(0.75, 0.78, 0.85, 1),
             size_hint_y=None,
-            height=dp(74),
+            height=dp(78),
             halign='center',
             valign='middle'
         )
@@ -864,8 +866,51 @@ class YTClipperProAI(App):
 
     def on_start(self):
         if platform == 'android':
-            Clock.schedule_once(lambda dt: self.request_android_permissions(), 0.5)
-            Clock.schedule_once(lambda dt: _bind_android_internet_network(), 0.7)
+            Clock.schedule_once(lambda dt: self.request_android_permissions(), 0.4)
+            Clock.schedule_once(lambda dt: self.verify_android_network_permission(), 0.8)
+
+    def verify_android_network_permission(self):
+        """Mengecek langsung apakah kernel Android mengizinkan socket internet pada aplikasi ini."""
+        def _probe():
+            has_manifest_net = True
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                activity = PythonActivity.mActivity
+                if activity is not None:
+                    pm = activity.getPackageManager()
+                    pkg = activity.getPackageName()
+                    res = pm.checkPermission('android.permission.INTERNET', pkg)
+                    has_manifest_net = (res == 0)
+            except Exception:
+                pass
+
+            if not has_manifest_net:
+                Clock.schedule_once(
+                    lambda dt: self.update_status(
+                        'BLOKIR IZIN ANDROID: Hapus (Uninstall) aplikasi ini dulu dari HP, lalu install ulang APK baru agar izin Internet aktif!',
+                        True
+                    )
+                )
+                return
+
+            try:
+                s = socket.create_connection(('1.1.1.1', 443), timeout=3.0)
+                s.close()
+                Clock.schedule_once(
+                    lambda dt: self.update_status('Siap (Koneksi Internet & Penyimpanan Aktif). Hasil di Download/YTClipper.', False, is_success=True)
+                )
+            except PermissionError:
+                Clock.schedule_once(
+                    lambda dt: self.update_status(
+                        'BLOKIR CACHE ANDROID: Uninstall aplikasi lama dulu lalu install ulang APK baru (jangan ditimpa Update)!',
+                        True
+                    )
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_probe, daemon=True).start()
 
     def request_android_permissions(self):
         if platform == 'android':
@@ -883,9 +928,15 @@ class YTClipperProAI(App):
                 pass
 
     def format_network_error(self, prefix_label, raw_err):
-        clean = re.sub(r'\x1b\[[0-9;]*m', '', str(raw_err))
+        raw_str = str(raw_err)
+        if 'Operation not permitted' in raw_str or 'Errno 1' in raw_str:
+            return (
+                'Izin Internet diblokir sistem Android! Solusi: Hapus (Uninstall) aplikasi lama terlebih dahulu, '
+                'lalu instal ulang file APK terbaru (jangan pilih Perbarui/Update).'
+            )
+        clean = re.sub(r'\x1b\[[0-9;]*m', '', raw_str)
         clean = clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')
-        return f'{prefix_label}: {clean[:155]}'
+        return f'{prefix_label}: {clean[:150]}'
 
     def make_lbl(self, text, size, color, height, markup=False):
         lbl = Label(text=text, markup=markup, font_size=f'{size}sp', color=color, size_hint_y=None, height=dp(height), halign='left')
@@ -1153,9 +1204,6 @@ class YTClipperProAI(App):
             self.update_status(f'Masukkan API Key {provider} lalu klik Simpan Key!', True)
             return
 
-        if platform == 'android':
-            _bind_android_internet_network()
-
         self.is_busy = True
         self.btn_analyze_ai.disabled = True
         self.btn_analyze_ai.set_color((0.35, 0.28, 0.48, 1))
@@ -1355,7 +1403,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.3'
+            'User-Agent': 'YTClipperPro/2.4'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -1551,9 +1599,6 @@ class YTClipperProAI(App):
         if (start and not end) or (not start and end):
             self.update_status('Isi kedua waktu (Mulai & Selesai) atau kosongkan.', True)
             return
-
-        if platform == 'android':
-            _bind_android_internet_network()
 
         is_cutting = bool(start and end)
         s_sec, e_sec = 0, 0
