@@ -21,14 +21,46 @@ except Exception:
     pass
 
 
+def get_android_exec_dir():
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass('org.kivy.android.PythonActivity')
+        ctx = PythonActivity.mActivity
+        if ctx:
+            files_dir = ctx.getFilesDir().getAbsolutePath()
+            exec_dir = os.path.join(files_dir, 'ffmpeg_bin')
+            os.makedirs(exec_dir, exist_ok=True)
+            return exec_dir
+    except Exception:
+        pass
+    home_dir = os.path.expanduser('~/.ytclipper_bin')
+    os.makedirs(home_dir, exist_ok=True)
+    return home_dir
+
+
 def resolve_ffmpeg_binary():
     app_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
+    exec_dir = get_android_exec_dir()
+    target_ffmpeg = os.path.join(exec_dir, 'ffmpeg')
+
+    bundled_sources = [
+        os.path.join(app_dir, 'ffmpeg_arm64.bin'),
         os.path.join(app_dir, 'bin', 'ffmpeg'),
         os.path.join(app_dir, 'ffmpeg'),
-        '/data/data/org.alpispiu.ytclipperpro/files/app/bin/ffmpeg',
-        '/data/data/org.alpispiu.ytclipperpro/files/app/ffmpeg',
+        '/data/data/org.alpispiu.ytclipperpro/files/app/ffmpeg_arm64.bin',
     ]
+
+    for src in bundled_sources:
+        if os.path.isfile(src) and os.path.getsize(src) > 1000000:
+            try:
+                if not os.path.isfile(target_ffmpeg) or os.path.getsize(target_ffmpeg) != os.path.getsize(src):
+                    shutil.copy2(src, target_ffmpeg)
+                os.chmod(target_ffmpeg, 0o755)
+                if os.access(target_ffmpeg, os.X_OK):
+                    os.environ['PATH'] = exec_dir + os.pathsep + os.environ.get('PATH', '')
+                    return target_ffmpeg
+            except Exception:
+                pass
 
     try:
         from jnius import autoclass
@@ -37,24 +69,19 @@ def resolve_ffmpeg_binary():
         if ctx:
             native_dir = ctx.getApplicationInfo().nativeLibraryDir
             if native_dir:
-                candidates.append(os.path.join(native_dir, 'libffmpeg.so'))
-                candidates.append(os.path.join(native_dir, 'ffmpeg'))
+                for n_name in ('libffmpeg.so', 'ffmpeg'):
+                    cand = os.path.join(native_dir, n_name)
+                    if os.path.isfile(cand):
+                        os.environ['PATH'] = native_dir + os.pathsep + os.environ.get('PATH', '')
+                        return cand
     except Exception:
         pass
-
-    for cand in candidates:
-        if os.path.isfile(cand):
-            try:
-                st = os.stat(cand)
-                os.chmod(cand, st.st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-            except Exception:
-                pass
-            return cand
 
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and os.path.isfile(exe):
+            os.environ['PATH'] = os.path.dirname(exe) + os.pathsep + os.environ.get('PATH', '')
             return exe
     except Exception:
         pass
@@ -172,6 +199,10 @@ class StyledInput(TextInput):
 
 class YTClipperProAI(App):
     def build(self):
+        global FFMPEG_BIN
+        if not FFMPEG_BIN:
+            FFMPEG_BIN = resolve_ffmpeg_binary()
+
         self.source_type = 'youtube'
         self.local_video_path = ''
         self.local_srt_path = ''
@@ -679,7 +710,7 @@ class YTClipperProAI(App):
         self.card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
         self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(10))
         self.card_status.add_widget(self.progress_bar)
-        ffmpeg_note = 'FFmpeg Siap' if FFMPEG_BIN else 'Mode Unduh Langsung'
+        ffmpeg_note = 'FFmpeg Aktif' if FFMPEG_BIN else 'FFmpeg Belum Terdeteksi'
         self.status_label = Label(
             text=f'Siap ({ffmpeg_note}). Hasil di Download/YTClipper.',
             font_size='11.5sp',
@@ -1625,7 +1656,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.3'
+            'User-Agent': 'YTClipperPro/2.4'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -2470,7 +2501,7 @@ class YTClipperProAI(App):
                 'progress_hooks': [self.progress_hook],
             }
             if FFMPEG_BIN:
-                ydl_opts['ffmpeg_location'] = FFMPEG_BIN
+                ydl_opts['ffmpeg_location'] = os.path.dirname(FFMPEG_BIN) if os.path.basename(FFMPEG_BIN) == 'ffmpeg' else FFMPEG_BIN
                 if fmt != 'm4a':
                     ydl_opts['merge_output_format'] = 'mp4'
                 if is_cutting:
