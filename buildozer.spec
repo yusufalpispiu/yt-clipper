@@ -4,8 +4,9 @@ package.name = ytclipperpro
 package.domain = org.alpispiu
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,json
-version = 2.1
-requirements = python3,kivy==2.3.0,yt-dlp,imageio-ffmpeg,openssl,certifi
+source.include_patterns = bin/ffmpeg
+version = 2.2
+requirements = python3,kivy==2.3.0,yt-dlp,openssl,certifi
 orientation = portrait
 fullscreen = 0
 
