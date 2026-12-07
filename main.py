@@ -4,6 +4,7 @@ import random
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -63,6 +64,102 @@ def _bind_android_internet_network():
     return False
 
 
+def _java_dns_resolve(host):
+    """Resolusi DNS menggunakan stack jaringan Java/JVM Android (sama seperti Chrome/YouTube)."""
+    ips = []
+    try:
+        from jnius import autoclass
+        InetAddress = autoclass('java.net.InetAddress')
+        addrs = InetAddress.getAllByName(host)
+        for addr in addrs:
+            ip_str = addr.getHostAddress()
+            if not ip_str:
+                continue
+            if '%' in ip_str:
+                ip_str = ip_str.split('%')[0]
+            fam = socket.AF_INET6 if ':' in ip_str else socket.AF_INET
+            item = (fam, ip_str)
+            if item not in ips:
+                ips.append(item)
+    except Exception:
+        pass
+    return ips
+
+
+def _query_doh_tcp443(host, qtype_str, doh_ip, sni_host, path_prefix):
+    """Resolusi DNS-over-HTTPS melalui TCP Port 443 (anti-blokir port 53 operator seluler)."""
+    ips = []
+    fam_conn = socket.AF_INET6 if ':' in doh_ip else socket.AF_INET
+    addr_conn = (doh_ip, 443, 0, 0) if fam_conn == socket.AF_INET6 else (doh_ip, 443)
+    raw_sock = socket.socket(fam_conn, socket.SOCK_STREAM)
+    raw_sock.settimeout(4.0)
+    tls_sock = None
+    try:
+        raw_sock.connect(addr_conn)
+        ctx = ssl._create_unverified_context()
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host)
+        req_str = (
+            f'GET {path_prefix}?name={host}&type={qtype_str} HTTP/1.1\r\n'
+            f'Host: {sni_host}\r\n'
+            'Accept: application/dns-json\r\n'
+            'Connection: close\r\n\r\n'
+        )
+        tls_sock.sendall(req_str.encode('ascii'))
+        chunks = []
+        while True:
+            data = tls_sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+        raw_resp = b''.join(chunks).decode('utf-8', errors='ignore')
+        body = raw_resp.split('\r\n\r\n', 1)[1] if '\r\n\r\n' in raw_resp else raw_resp
+        json_start = body.find('{')
+        json_end = body.rfind('}')
+        if json_start != -1 and json_end != -1:
+            parsed = json.loads(body[json_start:json_end + 1])
+            for ans in parsed.get('Answer', []):
+                ans_type = ans.get('type')
+                ans_data = str(ans.get('data', '')).strip()
+                if ans_type == 1 and '.' in ans_data:
+                    item = (socket.AF_INET, ans_data)
+                    if item not in ips:
+                        ips.append(item)
+                elif ans_type == 28 and ':' in ans_data:
+                    item = (socket.AF_INET6, ans_data)
+                    if item not in ips:
+                        ips.append(item)
+    except Exception:
+        pass
+    finally:
+        try:
+            if tls_sock is not None:
+                tls_sock.close()
+            else:
+                raw_sock.close()
+        except Exception:
+            pass
+    return ips
+
+
+def _doh_dns_resolve(host):
+    doh_endpoints = [
+        ('1.1.1.1', 'cloudflare-dns.com', '/dns-query'),
+        ('8.8.8.8', 'dns.google', '/resolve'),
+        ('2606:4700:4700::1111', 'cloudflare-dns.com', '/dns-query'),
+        ('2001:4860:4860::8888', 'dns.google', '/resolve'),
+    ]
+    ips = []
+    for doh_ip, sni_host, path_prefix in doh_endpoints:
+        for qtype_str in ('A', 'AAAA'):
+            found = _query_doh_tcp443(host, qtype_str, doh_ip, sni_host, path_prefix)
+            for item in found:
+                if item not in ips:
+                    ips.append(item)
+        if ips:
+            break
+    return ips
+
+
 def _parse_dns_name(buf, offset):
     labels = []
     jumped = False
@@ -100,7 +197,7 @@ def _query_udp_dns_server(host, qtype, dns_ip):
     packet = header + qname + question
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(3.5)
+    sock.settimeout(3.0)
     try:
         sock.sendto(packet, (dns_ip, 53))
         resp, _ = sock.recvfrom(2048)
@@ -136,36 +233,23 @@ def _query_udp_dns_server(host, qtype, dns_ip):
     return ips
 
 
-def _udp_dns_resolve(host, port, family=0, type=0, proto=0):
-    now = time.time()
-    with _dns_lock:
-        cached = _dns_cache.get(host)
-        if cached and (now - cached[0]) < 300:
-            resolved_ips = cached[1]
-        else:
-            resolved_ips = None
+def _udp_dns_resolve(host):
+    ips = []
+    for dns_ip in ('8.8.8.8', '1.1.1.1'):
+        for qt in (1, 28):
+            try:
+                found = _query_udp_dns_server(host, qt, dns_ip)
+                for item in found:
+                    if item not in ips:
+                        ips.append(item)
+            except Exception:
+                pass
+        if ips:
+            break
+    return ips
 
-    if resolved_ips is None:
-        resolved_ips = []
-        qtypes = [1] if family == socket.AF_INET else ([28] if family == socket.AF_INET6 else [1, 28])
-        for dns_ip in ('8.8.8.8', '1.1.1.1'):
-            for qt in qtypes:
-                try:
-                    found = _query_udp_dns_server(host, qt, dns_ip)
-                    for item in found:
-                        if item not in resolved_ips:
-                            resolved_ips.append(item)
-                except Exception:
-                    pass
-            if resolved_ips:
-                break
-        if resolved_ips:
-            with _dns_lock:
-                _dns_cache[host] = (now, resolved_ips)
 
-    if not resolved_ips:
-        return []
-
+def _build_addrinfo_tuples(resolved_ips, port, family=0, type=0, proto=0):
     port_num = int(port) if port is not None else 0
     socktypes = [type] if type else [socket.SOCK_STREAM, socket.SOCK_DGRAM]
     results = []
@@ -184,13 +268,32 @@ def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         return _orig_getaddrinfo(host, port, family, type, proto, flags)
     except socket.gaierror:
         if host and not isinstance(host, bytes):
+            now = time.time()
+            with _dns_lock:
+                cached = _dns_cache.get(host)
+                if cached and (now - cached[0]) < 300:
+                    tuples = _build_addrinfo_tuples(cached[1], port, family, type, proto)
+                    if tuples:
+                        return tuples
+
             _bind_android_internet_network()
             try:
                 return _orig_getaddrinfo(host, port, family, type, proto, flags)
             except socket.gaierror:
-                udp_res = _udp_dns_resolve(host, port, family, type, proto)
-                if udp_res:
-                    return udp_res
+                pass
+
+            resolved = _java_dns_resolve(host)
+            if not resolved:
+                resolved = _doh_dns_resolve(host)
+            if not resolved:
+                resolved = _udp_dns_resolve(host)
+
+            if resolved:
+                with _dns_lock:
+                    _dns_cache[host] = (now, resolved)
+                tuples = _build_addrinfo_tuples(resolved, port, family, type, proto)
+                if tuples:
+                    return tuples
         raise
 
 
@@ -327,10 +430,6 @@ class YTClipperProAI(App):
             saved_wm_text = wm_data.get('text', '')
         else:
             saved_wm_text = ''
-
-        self.request_android_permissions()
-        if platform == 'android':
-            Clock.schedule_once(lambda dt: _bind_android_internet_network(), 0.4)
 
         root = ScrollView(do_scroll_x=False)
         self.main_box = BoxLayout(
@@ -762,6 +861,11 @@ class YTClipperProAI(App):
         self.update_badge()
         root.add_widget(self.main_box)
         return root
+
+    def on_start(self):
+        if platform == 'android':
+            Clock.schedule_once(lambda dt: self.request_android_permissions(), 0.5)
+            Clock.schedule_once(lambda dt: _bind_android_internet_network(), 0.7)
 
     def request_android_permissions(self):
         if platform == 'android':
@@ -1251,7 +1355,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.2'
+            'User-Agent': 'YTClipperPro/2.3'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
