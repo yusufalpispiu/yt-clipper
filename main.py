@@ -37,11 +37,50 @@ def get_android_exec_dir():
     return home_dir
 
 
+def _ffmpeg_works(path):
+    """Tes nyata: binary harus bisa jalan dan keluar 'ffmpeg version'.
+    Cek file-ada saja TIDAK cukup — binary Linux di Android akan gagal
+    di sini, dan itu penyebab error yt-dlp:
+    'ffmpeg is not installed. aborting'."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        proc = subprocess.run(
+            [path, '-version'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6
+        )
+        out = (proc.stdout + proc.stderr).decode('utf-8', errors='ignore')
+        return proc.returncode == 0 and 'ffmpeg version' in out.lower()
+    except Exception:
+        return False
+
+
+def _install_ffmpeg_candidate(src, exec_dir):
+    """Copy binary ke folder private app sebagai 'ffmpeg', chmod +x,
+    lalu TES jalan atau tidak. Return path kalau lolos, else None."""
+    dest = os.path.join(exec_dir, 'ffmpeg')
+    try:
+        if os.path.lexists(dest):
+            os.remove(dest)
+        shutil.copy2(src, dest)
+        os.chmod(dest, 0o755)
+        if _ffmpeg_works(dest):
+            os.environ['PATH'] = exec_dir + os.pathsep + os.environ.get('PATH', '')
+            return dest
+    except Exception:
+        pass
+    try:
+        if os.path.lexists(dest):
+            os.remove(dest)
+    except Exception:
+        pass
+    return None
+
+
 def resolve_ffmpeg_binary():
     exec_dir = get_android_exec_dir()
-    symlink_ffmpeg = os.path.join(exec_dir, 'ffmpeg')
 
-    # 1. Android SELinux-safe path: nativeLibraryDir/libffmpeg.so -> symlink named 'ffmpeg'
+    # 1. Android: nativeLibraryDir/libffmpeg.so -> copy sebagai 'ffmpeg' + TES
     try:
         from jnius import autoclass
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
@@ -52,47 +91,36 @@ def resolve_ffmpeg_binary():
                 for n_name in ('libffmpeg.so', 'ffmpeg'):
                     cand = os.path.join(native_dir, n_name)
                     if os.path.isfile(cand) and os.path.getsize(cand) > 1000000:
-                        try:
-                            if os.path.lexists(symlink_ffmpeg):
-                                os.remove(symlink_ffmpeg)
-                            os.symlink(cand, symlink_ffmpeg)
-                            os.environ['PATH'] = exec_dir + os.pathsep + native_dir + os.pathsep + os.environ.get('PATH', '')
-                            return symlink_ffmpeg
-                        except Exception:
-                            os.environ['PATH'] = native_dir + os.pathsep + os.environ.get('PATH', '')
-                            return cand
+                        got = _install_ffmpeg_candidate(cand, exec_dir)
+                        if got:
+                            return got
     except Exception:
         pass
 
-    # 2. Desktop / Fallback paths
+    # 2. Desktop / Fallback paths — copy + TES juga
     app_dir = os.path.dirname(os.path.abspath(__file__))
     for src in (
         os.path.join(app_dir, 'ffmpeg_arm64.bin'),
         os.path.join(app_dir, 'bin', 'ffmpeg'),
         os.path.join(app_dir, 'ffmpeg'),
+        os.path.join(app_dir, 'assets', 'ffmpeg'),
     ):
         if os.path.isfile(src) and os.path.getsize(src) > 1000000:
-            try:
-                if not os.path.isfile(symlink_ffmpeg) or os.path.getsize(symlink_ffmpeg) != os.path.getsize(src):
-                    shutil.copy2(src, symlink_ffmpeg)
-                os.chmod(symlink_ffmpeg, 0o755)
-                if os.access(symlink_ffmpeg, os.X_OK):
-                    os.environ['PATH'] = exec_dir + os.pathsep + os.environ.get('PATH', '')
-                    return symlink_ffmpeg
-            except Exception:
-                pass
+            got = _install_ffmpeg_candidate(src, exec_dir)
+            if got:
+                return got
 
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
-        if exe and os.path.isfile(exe):
+        if exe and os.path.isfile(exe) and _ffmpeg_works(exe):
             os.environ['PATH'] = os.path.dirname(exe) + os.pathsep + os.environ.get('PATH', '')
             return exe
     except Exception:
         pass
 
     found = shutil.which('ffmpeg')
-    if found:
+    if found and _ffmpeg_works(found):
         return found
 
     return None
@@ -1998,7 +2026,7 @@ class YTClipperProAI(App):
                 final_path
             ]
             try:
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
                 if proc.returncode == 0 and os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
                     return True, ''
                 last_err = proc.stderr.decode('utf-8', errors='ignore')[-180:]
@@ -2174,7 +2202,7 @@ class YTClipperProAI(App):
         }
         s_opts, upper = style_params.get(style_key, style_params['clean_white'])
         filters = []
-        for st, en, txt in cues[:45]:
+        for st, en, txt in cues[:25]:
             disp = txt.upper() if upper else txt
             esc = self.escape_drawtext_str(disp)
             filters.append(
@@ -2264,6 +2292,10 @@ class YTClipperProAI(App):
 
     def get_target_dimensions(self, fmt, ratio, src_w, src_h):
         base_short = 1080 if fmt == '1080p' else (480 if fmt == '480p' else 720)
+        # FIX: 9:16 Blur di 1080p terlalu berat (boxblur 1080x1920) -> OOM / force close.
+        # Paksa maks 720p untuk mode Blur saja; Crop tetap boleh 1080p.
+        if ratio == '9:16_blur':
+            base_short = min(base_short, 720)
         if ratio in ('9:16_blur', '9:16_crop'):
             w = base_short
             h = 1920 if base_short == 1080 else (854 if base_short == 480 else 1280)
@@ -2277,6 +2309,10 @@ class YTClipperProAI(App):
         return max(320, w), max(320, h)
 
     def process_video_with_effects(self, downloaded_file, final_path, fmt, ratio, sub_style, cues, wm_cfg, is_cutting, s_sec, e_sec, src_w, src_h, temp_dir, temp_tag):
+        # FIX: jangan panggil FFmpeg kalau binary-nya tidak lolos tes.
+        # Caller akan menyelamatkan file mentah, bukan force close.
+        if not FFMPEG_BIN or not _ffmpeg_works(FFMPEG_BIN):
+            raise RuntimeError('FFmpeg tidak tersedia untuk render efek.')
         out_w, out_h = self.get_target_dimensions(fmt, ratio, src_w, src_h)
         trim_args = ['-ss', str(s_sec), '-t', str(max(1, e_sec - s_sec))] if is_cutting else []
 
@@ -2454,6 +2490,13 @@ class YTClipperProAI(App):
         global FFMPEG_BIN
         if not FFMPEG_BIN:
             FFMPEG_BIN = resolve_ffmpeg_binary()
+        # FIX: tes ulang — kalau binary rusak (mis. binary Linux di Android),
+        # paksa None supaya yt-dlp pakai format file-tunggal, bukan bv*+ba
+        # yang akan abort dengan 'ffmpeg is not installed'.
+        if FFMPEG_BIN and not _ffmpeg_works(FFMPEG_BIN):
+            FFMPEG_BIN = None
+        if not FFMPEG_BIN:
+            self.log_to_ui('FFmpeg tidak terdeteksi — download file tunggal (tanpa merge).')
 
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
@@ -2553,6 +2596,12 @@ class YTClipperProAI(App):
         if last_error is not None:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))
             err_clean = err_clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')
+            # FIX: simpan error LENGKAP ke file, jangan cuma 105 karakter di layar
+            try:
+                with open(os.path.join(base_dir, 'ytclipper_error.log'), 'w', encoding='utf-8') as lf:
+                    lf.write(f'URL: {url}\nFFMPEG_BIN: {FFMPEG_BIN}\nFormat: {fmt_str}\nError:\n{err_clean}\n')
+            except Exception:
+                pass
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean[:105]}', True, 0))
             return
 
