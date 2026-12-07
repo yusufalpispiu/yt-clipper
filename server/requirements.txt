@@ -1,0 +1,5 @@
+fastapi>=0.115,<0.120
+uvicorn[standard]>=0.30,<0.35
+yt-dlp>=2025.11.12
+requests>=2.32
+pydantic>=2.7
