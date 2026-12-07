@@ -3,9 +3,8 @@ title = YT Clipper Pro AI
 package.name = ytclipperpro
 package.domain = org.alpispiu
 source.dir = .
-source.include_exts = py,png,jpg,jpeg,kv,atlas,json
-source.include_patterns = bin/ffmpeg
-version = 2.3
+source.include_exts = py,png,jpg,jpeg,kv,atlas,json,bin
+version = 2.4
 requirements = python3,kivy==2.3.0,yt-dlp,openssl,certifi
 orientation = portrait
 fullscreen = 0
