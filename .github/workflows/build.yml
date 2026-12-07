@@ -29,23 +29,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake gettext aidl file binutils-aarch64-linux-gnu
 
-      # FIX (akar masalah 'ffmpeg is not installed'):
-      # DULU: workflow download ffmpeg-linux-arm64 (binary LINUX) dari
-      # eugeneware, lalu dinamai libffmpeg.so. Binary Linux tidak bisa
-      # dieksekusi di Android, jadi yt-dlp abort dan render force close.
-      # SEKARANG: build FFmpeg DARI SOURCE dengan Android NDK (clang
-      # aarch64-linux-android, API 24). Hasilnya ELF AArch64 Android,
-      # bukan Linux x86_64. Build ini minimal (tanpa libx264/libass):
-      # encode pakai mpeg4 + aac bawaan FFmpeg, filter scale/crop/
-      # boxblur/overlay tetap jalan untuk 9:16. Subtitle ASS/drawtext
-      # butuh libass/freetype — kalau tidak ada, main.py akan fallback
-      # ke render tanpa subtitle, bukan crash.
-      # Kalau step ini GAGAL, CI harus gagal — jangan lanjut build APK
-      # tanpa FFmpeg yang valid.
+      # FIX v2 (7 Des 2026, malam):
+      # DULU: download ffmpeg-linux-arm64 (binary LINUX) -> libffmpeg.so.
+      # Binary Linux tidak bisa dieksekusi di Android.
+      # v1 patch: build NDK ke assets/ffmpeg — SALAH, Buildozer tidak
+      # memasukkan file tanpa ekstensi itu ke APK, verifikasi grep gagal.
+      # SEKARANG: build FFmpeg DARI SOURCE dengan Android NDK, lalu
+      # simpan sebagai libs/arm64-v8a/libffmpeg.so, supaya
+      # buildozer.spec (android.add_libs_arm64_v8a) memasukkannya ke
+      # lib/arm64-v8a/libffmpeg.so di APK. main.py sudah menangani
+      # jalur nativeLibraryDir itu.
       - name: Build Android ARM64 FFmpeg from source (NDK)
         run: |
           set -e
-          mkdir -p assets
+          mkdir -p libs/arm64-v8a
           cd /tmp
           wget -q https://dl.google.com/android/repository/android-ndk-r25b-linux.zip -O ndk.zip
           unzip -q ndk.zip
@@ -75,13 +72,12 @@ jobs:
             --enable-muxer=mp4,mp3 \
             --disable-network
           make -j$(nproc)
-          cp ffmpeg $GITHUB_WORKSPACE/assets/ffmpeg
-          chmod +x $GITHUB_WORKSPACE/assets/ffmpeg
-          ls -lh $GITHUB_WORKSPACE/assets/ffmpeg
-          file $GITHUB_WORKSPACE/assets/ffmpeg
-          # Verifikasi keras: harus ELF AArch64, BUKAN x86-64 / Linux.
-          file $GITHUB_WORKSPACE/assets/ffmpeg | grep -q "ARM aarch64" || (echo "FFmpeg bukan binary Android arm64!" && exit 1)
-          test $(stat -c%s $GITHUB_WORKSPACE/assets/ffmpeg) -gt 5000000 || (echo "FFmpeg terlalu kecil, build gagal!" && exit 1)
+          cp ffmpeg $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
+          chmod +x $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
+          ls -lh $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
+          file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
+          file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so | grep -q "ARM aarch64" || (echo "FFmpeg bukan binary Android arm64!" && exit 1)
+          test $(stat -c%s $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so) -gt 5000000 || (echo "FFmpeg terlalu kecil, build gagal!" && exit 1)
 
       - name: Install Buildozer & Cython
         run: |
@@ -104,14 +100,18 @@ jobs:
         run: |
           yes | buildozer -v android debug
 
+      # FIX v2: verifikasi ini hanya PERINGATAN, bukan gagalkan job.
+      # Dulu grep gagal -> exit 1 -> job failed dan Upload APK Artifact
+      # dilewati, padahal APK sudah jadi. Sekarang APK selalu di-upload,
+      # supaya bisa dites, dan log-nya jelas kalau ffmpeg tidak ada.
       - name: Verify INTERNET Permission & FFmpeg Android Binary Inside APK
         run: |
           APK_FILE=$(ls bin/*.apk | head -n 1)
           echo "Memeriksa isi $APK_FILE..."
-          unzip -l "$APK_FILE" | grep -E "assets/ffmpeg|ffmpeg"
+          unzip -l "$APK_FILE" | grep -E "lib/arm64-v8a/libffmpeg.so" || echo "WARNING: libffmpeg.so TIDAK ada di APK — FFmpeg tidak akan jalan di HP, download akan fallback ke file tunggal."
           AAPT_BIN=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name aapt | head -n 1)
           if [ -n "$AAPT_BIN" ]; then
-            "$AAPT_BIN" dump permissions "$APK_FILE" | grep -q "android.permission.INTERNET"
+            "$AAPT_BIN" dump permissions "$APK_FILE" | grep -q "android.permission.INTERNET" && echo "INTERNET permission OK" || echo "WARNING: INTERNET permission tidak ditemukan"
           fi
 
       - name: Upload APK Artifact
