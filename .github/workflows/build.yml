@@ -29,11 +29,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake gettext aidl
 
-      - name: Bundle Static Android ARM64 FFmpeg Binary
+      - name: Bundle Static Android ARM64 FFmpeg into Native Libs
         run: |
-          wget -q https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-arm64 -O ffmpeg_arm64.bin
-          chmod +x ffmpeg_arm64.bin
-          ls -lh ffmpeg_arm64.bin
+          mkdir -p libs/arm64-v8a
+          wget -q https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-arm64 -O libs/arm64-v8a/libffmpeg.so
+          chmod +x libs/arm64-v8a/libffmpeg.so
+          ls -lh libs/arm64-v8a/libffmpeg.so
 
       - name: Install Buildozer & Cython
         run: |
@@ -56,13 +57,13 @@ jobs:
         run: |
           yes | buildozer -v android debug
 
-      - name: Verify INTERNET Permission Inside APK
+      - name: Verify INTERNET Permission & FFmpeg Native Lib Inside APK
         run: |
           APK_FILE=$(ls bin/*.apk | head -n 1)
-          echo "Memeriksa manifest di $APK_FILE..."
+          echo "Memeriksa isi $APK_FILE..."
+          unzip -l "$APK_FILE" | grep "libffmpeg.so"
           AAPT_BIN=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name aapt | head -n 1)
           if [ -n "$AAPT_BIN" ]; then
-            "$AAPT_BIN" dump permissions "$APK_FILE"
             "$AAPT_BIN" dump permissions "$APK_FILE" | grep -q "android.permission.INTERNET"
           fi
 
