@@ -29,6 +29,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake gettext aidl
 
+      - name: Bundle Static Android ARM64 FFmpeg Binary
+        run: |
+          mkdir -p bin
+          wget -q https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-arm64 -O bin/ffmpeg
+          chmod +x bin/ffmpeg
+          ls -lh bin/ffmpeg
+
       - name: Install Buildozer & Cython
         run: |
           pip install --upgrade pip
@@ -65,4 +72,3 @@ jobs:
         with:
           name: YT-Clipper-Pro-AI-APK
           path: bin/*.apk
-          
