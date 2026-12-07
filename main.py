@@ -1,11 +1,7 @@
 import json
 import os
-import random
 import re
 import shutil
-import socket
-import ssl
-import struct
 import subprocess
 import sys
 import threading
@@ -23,284 +19,6 @@ try:
 except Exception:
     pass
 
-_orig_getaddrinfo = socket.getaddrinfo
-_dns_cache = {}
-_dns_lock = threading.Lock()
-
-
-def _bind_android_internet_network():
-    """Hanya mengikat jaringan jika active network kosong, dan wajib tidak dibatasi operator (NOT_RESTRICTED)."""
-    try:
-        from jnius import autoclass
-        PythonActivity = autoclass('org.kivy.android.PythonActivity')
-        Context = autoclass('android.content.Context')
-        activity = PythonActivity.mActivity
-        if activity is None:
-            return False
-        cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE)
-        if cm is None:
-            return False
-
-        # Jika sistem Android sudah punya jaringan aktif default, jangan ditimpa
-        if cm.getActiveNetwork() is not None:
-            return True
-
-        chosen_net = None
-        all_nets = cm.getAllNetworks()
-        for net in all_nets:
-            caps = cm.getNetworkCapabilities(net)
-            if caps is None:
-                continue
-            has_internet = caps.hasCapability(12)       # NET_CAPABILITY_INTERNET
-            not_restricted = caps.hasCapability(13)     # NET_CAPABILITY_NOT_RESTRICTED (hindari jalur IMS/VoLTE)
-            is_validated = caps.hasCapability(16)       # NET_CAPABILITY_VALIDATED
-            if has_internet and not_restricted and is_validated:
-                chosen_net = net
-                break
-
-        if chosen_net is not None:
-            cm.bindProcessToNetwork(chosen_net)
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _java_dns_resolve(host):
-    """Resolusi DNS menggunakan stack jaringan Java/JVM Android (sama seperti Chrome/YouTube)."""
-    ips = []
-    try:
-        from jnius import autoclass
-        InetAddress = autoclass('java.net.InetAddress')
-        addrs = InetAddress.getAllByName(host)
-        for addr in addrs:
-            ip_str = addr.getHostAddress()
-            if not ip_str:
-                continue
-            if '%' in ip_str:
-                ip_str = ip_str.split('%')[0]
-            fam = socket.AF_INET6 if ':' in ip_str else socket.AF_INET
-            item = (fam, ip_str)
-            if item not in ips:
-                ips.append(item)
-    except Exception:
-        pass
-    return ips
-
-
-def _query_doh_tcp443(host, qtype_str, doh_ip, sni_host, path_prefix):
-    """Resolusi DNS-over-HTTPS melalui TCP Port 443 (anti-blokir port 53 operator seluler)."""
-    ips = []
-    fam_conn = socket.AF_INET6 if ':' in doh_ip else socket.AF_INET
-    addr_conn = (doh_ip, 443, 0, 0) if fam_conn == socket.AF_INET6 else (doh_ip, 443)
-    raw_sock = socket.socket(fam_conn, socket.SOCK_STREAM)
-    raw_sock.settimeout(4.0)
-    tls_sock = None
-    try:
-        raw_sock.connect(addr_conn)
-        ctx = ssl._create_unverified_context()
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host)
-        req_str = (
-            f'GET {path_prefix}?name={host}&type={qtype_str} HTTP/1.1\r\n'
-            f'Host: {sni_host}\r\n'
-            'Accept: application/dns-json\r\n'
-            'Connection: close\r\n\r\n'
-        )
-        tls_sock.sendall(req_str.encode('ascii'))
-        chunks = []
-        while True:
-            data = tls_sock.recv(4096)
-            if not data:
-                break
-            chunks.append(data)
-        raw_resp = b''.join(chunks).decode('utf-8', errors='ignore')
-        body = raw_resp.split('\r\n\r\n', 1)[1] if '\r\n\r\n' in raw_resp else raw_resp
-        json_start = body.find('{')
-        json_end = body.rfind('}')
-        if json_start != -1 and json_end != -1:
-            parsed = json.loads(body[json_start:json_end + 1])
-            for ans in parsed.get('Answer', []):
-                ans_type = ans.get('type')
-                ans_data = str(ans.get('data', '')).strip()
-                if ans_type == 1 and '.' in ans_data:
-                    item = (socket.AF_INET, ans_data)
-                    if item not in ips:
-                        ips.append(item)
-                elif ans_type == 28 and ':' in ans_data:
-                    item = (socket.AF_INET6, ans_data)
-                    if item not in ips:
-                        ips.append(item)
-    except Exception:
-        pass
-    finally:
-        try:
-            if tls_sock is not None:
-                tls_sock.close()
-            else:
-                raw_sock.close()
-        except Exception:
-            pass
-    return ips
-
-
-def _doh_dns_resolve(host):
-    doh_endpoints = [
-        ('1.1.1.1', 'cloudflare-dns.com', '/dns-query'),
-        ('8.8.8.8', 'dns.google', '/resolve'),
-        ('2606:4700:4700::1111', 'cloudflare-dns.com', '/dns-query'),
-        ('2001:4860:4860::8888', 'dns.google', '/resolve'),
-    ]
-    ips = []
-    for doh_ip, sni_host, path_prefix in doh_endpoints:
-        for qtype_str in ('A', 'AAAA'):
-            found = _query_doh_tcp443(host, qtype_str, doh_ip, sni_host, path_prefix)
-            for item in found:
-                if item not in ips:
-                    ips.append(item)
-        if ips:
-            break
-    return ips
-
-
-def _parse_dns_name(buf, offset):
-    labels = []
-    jumped = False
-    orig_offset = offset
-    steps = 0
-    while offset < len(buf) and steps < 64:
-        steps += 1
-        length = buf[offset]
-        if length == 0:
-            if not jumped:
-                orig_offset = offset + 1
-            break
-        if (length & 0xC0) == 0xC0:
-            if offset + 1 >= len(buf):
-                break
-            ptr = ((length & 0x3F) << 8) | buf[offset + 1]
-            if not jumped:
-                orig_offset = offset + 2
-            offset = ptr
-            jumped = True
-        else:
-            offset += 1
-            labels.append(buf[offset:offset + length].decode('ascii', errors='ignore'))
-            offset += length
-            if not jumped:
-                orig_offset = offset
-    return '.'.join(labels), orig_offset
-
-
-def _query_udp_dns_server(host, qtype, dns_ip):
-    txid = random.randint(0, 65535)
-    header = struct.pack('!HHHHHH', txid, 0x0100, 1, 0, 0, 0)
-    qname = b''.join(bytes([len(p)]) + p.encode('ascii') for p in host.strip('.').split('.')) + b'\x00'
-    question = struct.pack('!HH', qtype, 1)
-    packet = header + qname + question
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(3.0)
-    try:
-        sock.sendto(packet, (dns_ip, 53))
-        resp, _ = sock.recvfrom(2048)
-    finally:
-        sock.close()
-
-    if len(resp) < 12:
-        return []
-    r_txid, _, qdcount, ancount, _, _ = struct.unpack('!HHHHHH', resp[:12])
-    if r_txid != txid or ancount == 0:
-        return []
-
-    pos = 12
-    for _ in range(qdcount):
-        _, pos = _parse_dns_name(resp, pos)
-        pos += 4
-
-    ips = []
-    for _ in range(ancount):
-        if pos >= len(resp):
-            break
-        _, pos = _parse_dns_name(resp, pos)
-        if pos + 10 > len(resp):
-            break
-        rtype, _, _, rdlength = struct.unpack('!HHIH', resp[pos:pos + 10])
-        pos += 10
-        rdata = resp[pos:pos + rdlength]
-        pos += rdlength
-        if rtype == 1 and rdlength == 4:
-            ips.append((socket.AF_INET, socket.inet_ntop(socket.AF_INET, rdata)))
-        elif rtype == 28 and rdlength == 16:
-            ips.append((socket.AF_INET6, socket.inet_ntop(socket.AF_INET6, rdata)))
-    return ips
-
-
-def _udp_dns_resolve(host):
-    ips = []
-    for dns_ip in ('8.8.8.8', '1.1.1.1'):
-        for qt in (1, 28):
-            try:
-                found = _query_udp_dns_server(host, qt, dns_ip)
-                for item in found:
-                    if item not in ips:
-                        ips.append(item)
-            except Exception:
-                pass
-        if ips:
-            break
-    return ips
-
-
-def _build_addrinfo_tuples(resolved_ips, port, family=0, type=0, proto=0):
-    port_num = int(port) if port is not None else 0
-    socktypes = [type] if type else [socket.SOCK_STREAM, socket.SOCK_DGRAM]
-    results = []
-    for fam, ip in resolved_ips:
-        if family not in (0, socket.AF_UNSPEC) and fam != family:
-            continue
-        for st in socktypes:
-            pr = proto if proto else (socket.IPPROTO_TCP if st == socket.SOCK_STREAM else socket.IPPROTO_UDP)
-            sa = (ip, port_num) if fam == socket.AF_INET else (ip, port_num, 0, 0)
-            results.append((fam, st, pr, '', sa))
-    return results
-
-
-def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    try:
-        return _orig_getaddrinfo(host, port, family, type, proto, flags)
-    except socket.gaierror:
-        if host and not isinstance(host, bytes):
-            now = time.time()
-            with _dns_lock:
-                cached = _dns_cache.get(host)
-                if cached and (now - cached[0]) < 300:
-                    tuples = _build_addrinfo_tuples(cached[1], port, family, type, proto)
-                    if tuples:
-                        return tuples
-
-            _bind_android_internet_network()
-            try:
-                return _orig_getaddrinfo(host, port, family, type, proto, flags)
-            except socket.gaierror:
-                pass
-
-            resolved = _java_dns_resolve(host)
-            if not resolved:
-                resolved = _doh_dns_resolve(host)
-            if not resolved:
-                resolved = _udp_dns_resolve(host)
-
-            if resolved:
-                with _dns_lock:
-                    _dns_cache[host] = (now, resolved)
-                tuples = _build_addrinfo_tuples(resolved, port, family, type, proto)
-                if tuples:
-                    return tuples
-        raise
-
-
-socket.getaddrinfo = _smart_getaddrinfo
-
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
@@ -311,10 +29,8 @@ from kivy.metrics import dp
 from kivy.storage.jsonstore import JsonStore
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
-from kivy.uix.filechooser import FileChooserIconView
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
-from kivy.uix.modalview import ModalView
 from kivy.uix.progressbar import ProgressBar
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
@@ -785,7 +501,7 @@ class YTClipperProAI(App):
         self.wm_text_input.bind(text=lambda inst, val: self.save_wm_settings())
 
         self.wm_logo_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(44))
-        logo_init_txt = f'Logo: {os.path.basename(self.wm_logo_path)}' if self.wm_logo_path else 'Belum ada file logo dipilih'
+        logo_init_txt = f'Logo: {os.path.basename(self.wm_logo_path)}' if (self.wm_logo_path and os.path.exists(self.wm_logo_path)) else 'Belum ada file logo dipilih'
         self.wm_logo_lbl = Label(
             text=logo_init_txt,
             font_size='11.5sp',
@@ -852,7 +568,7 @@ class YTClipperProAI(App):
             font_size='11.5sp',
             color=(0.75, 0.78, 0.85, 1),
             size_hint_y=None,
-            height=dp(78),
+            height=dp(58),
             halign='center',
             valign='middle'
         )
@@ -866,51 +582,7 @@ class YTClipperProAI(App):
 
     def on_start(self):
         if platform == 'android':
-            Clock.schedule_once(lambda dt: self.request_android_permissions(), 0.4)
-            Clock.schedule_once(lambda dt: self.verify_android_network_permission(), 0.8)
-
-    def verify_android_network_permission(self):
-        """Mengecek langsung apakah kernel Android mengizinkan socket internet pada aplikasi ini."""
-        def _probe():
-            has_manifest_net = True
-            try:
-                from jnius import autoclass
-                PythonActivity = autoclass('org.kivy.android.PythonActivity')
-                activity = PythonActivity.mActivity
-                if activity is not None:
-                    pm = activity.getPackageManager()
-                    pkg = activity.getPackageName()
-                    res = pm.checkPermission('android.permission.INTERNET', pkg)
-                    has_manifest_net = (res == 0)
-            except Exception:
-                pass
-
-            if not has_manifest_net:
-                Clock.schedule_once(
-                    lambda dt: self.update_status(
-                        'BLOKIR IZIN ANDROID: Hapus (Uninstall) aplikasi ini dulu dari HP, lalu install ulang APK baru agar izin Internet aktif!',
-                        True
-                    )
-                )
-                return
-
-            try:
-                s = socket.create_connection(('1.1.1.1', 443), timeout=3.0)
-                s.close()
-                Clock.schedule_once(
-                    lambda dt: self.update_status('Siap (Koneksi Internet & Penyimpanan Aktif). Hasil di Download/YTClipper.', False, is_success=True)
-                )
-            except PermissionError:
-                Clock.schedule_once(
-                    lambda dt: self.update_status(
-                        'BLOKIR CACHE ANDROID: Uninstall aplikasi lama dulu lalu install ulang APK baru (jangan ditimpa Update)!',
-                        True
-                    )
-                )
-            except Exception:
-                pass
-
-        threading.Thread(target=_probe, daemon=True).start()
+            Clock.schedule_once(lambda dt: self.request_android_permissions(), 0.5)
 
     def request_android_permissions(self):
         if platform == 'android':
@@ -918,25 +590,13 @@ class YTClipperProAI(App):
                 from android.permissions import Permission, request_permissions
                 perms = [
                     Permission.WRITE_EXTERNAL_STORAGE,
-                    Permission.READ_EXTERNAL_STORAGE,
+                    Permission.READ_EXTERNAL_STORAGE
                 ]
-                for extra in ('READ_MEDIA_VIDEO', 'READ_MEDIA_IMAGES', 'READ_MEDIA_AUDIO'):
-                    if hasattr(Permission, extra):
-                        perms.append(getattr(Permission, extra))
+                if hasattr(Permission, 'READ_MEDIA_IMAGES'):
+                    perms.append(Permission.READ_MEDIA_IMAGES)
                 request_permissions(perms)
             except Exception:
                 pass
-
-    def format_network_error(self, prefix_label, raw_err):
-        raw_str = str(raw_err)
-        if 'Operation not permitted' in raw_str or 'Errno 1' in raw_str:
-            return (
-                'Izin Internet diblokir sistem Android! Solusi: Hapus (Uninstall) aplikasi lama terlebih dahulu, '
-                'lalu instal ulang file APK terbaru (jangan pilih Perbarui/Update).'
-            )
-        clean = re.sub(r'\x1b\[[0-9;]*m', '', raw_str)
-        clean = clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')
-        return f'{prefix_label}: {clean[:150]}'
 
     def make_lbl(self, text, size, color, height, markup=False):
         lbl = Label(text=text, markup=markup, font_size=f'{size}sp', color=color, size_hint_y=None, height=dp(height), halign='left')
@@ -1085,49 +745,77 @@ class YTClipperProAI(App):
             pass
 
     def open_logo_picker(self, instance):
-        modal = ModalView(size_hint=(0.94, 0.82), background_color=(0, 0, 0, 0.85))
-        box = BoxLayout(orientation='vertical', padding=dp(12), spacing=dp(8))
-        with box.canvas.before:
-            Color(0.11, 0.11, 0.15, 1)
-            bg_r = RoundedRectangle(pos=box.pos, size=box.size, radius=[dp(14)])
-        box.bind(pos=lambda inst, val: setattr(bg_r, 'pos', val))
-        box.bind(size=lambda inst, val: setattr(bg_r, 'size', val))
+        if platform == 'android':
+            try:
+                from android import activity
+                from jnius import autoclass
 
-        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(34))
-        hdr.add_widget(self.make_lbl('[b]PILIH GAMBAR LOGO (PNG / JPG)[/b]', 11.5, (0.95, 0.95, 0.98, 1), 30, True))
-        btn_close = RoundedButton(text='TUTUP', font_size='11sp', bold=True, btn_color=(0.35, 0.18, 0.22, 1), radius=8, size_hint_x=None, width=dp(72))
-        btn_close.bind(on_press=lambda inst: modal.dismiss())
-        hdr.add_widget(btn_close)
-        box.add_widget(hdr)
+                Intent = autoclass('android.content.Intent')
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
 
-        start_dir = '/storage/emulated/0' if platform == 'android' and os.path.exists('/storage/emulated/0') else os.path.expanduser('~')
-        fc = FileChooserIconView(path=start_dir, filters=['*.png', '*.jpg', '*.jpeg', '*.webp', '*.PNG', '*.JPG', '*.JPEG'])
+                def _on_activity_result(request_code, result_code, intent):
+                    if request_code != 9042:
+                        return
+                    activity.unbind(on_activity_result=_on_activity_result)
+                    if result_code == -1 and intent is not None:
+                        uri = intent.getData()
+                        if uri is not None:
+                            self._copy_android_uri_to_logo(uri)
 
-        quick_row = GridLayout(cols=3, spacing=dp(6), size_hint_y=None, height=dp(34))
-        for q_name, sub_p in [('Download', 'Download'), ('Pictures', 'Pictures'), ('DCIM', 'DCIM')]:
-            full_q = os.path.join(start_dir, sub_p)
-            q_btn = RoundedButton(text=q_name, font_size='11sp', bold=True, btn_color=(0.20, 0.20, 0.28, 1), radius=8)
-            q_btn.bind(on_press=lambda inst, p=full_q: setattr(fc, 'path', p) if os.path.exists(p) else None)
-            quick_row.add_widget(q_btn)
-        box.add_widget(quick_row)
-        box.add_widget(fc)
+                activity.bind(on_activity_result=_on_activity_result)
+                pick_intent = Intent(Intent.ACTION_GET_CONTENT)
+                pick_intent.setType('image/*')
+                pick_intent.addCategory(Intent.CATEGORY_OPENABLE)
+                PythonActivity.mActivity.startActivityForResult(pick_intent, 9042)
+                return
+            except Exception as e:
+                self.update_status(f'Gagal membuka galeri: {str(e)[:60]}', True)
+                return
 
-        btn_pick = RoundedButton(text='GUNAKAN GAMBAR TERPILIH', font_size='12sp', bold=True, btn_color=(0.04, 0.62, 0.42, 1), radius=10, size_hint_y=None, height=dp(44))
+        # Fallback otomatis mencari logo di folder Pictures / Download jika bukan di Android
+        for folder in ('~/Pictures', '~/Downloads'):
+            exp = os.path.expanduser(folder)
+            if os.path.isdir(exp):
+                for fn in os.listdir(exp):
+                    if fn.lower().endswith(('.png', '.jpg', '.jpeg')):
+                        self.wm_logo_path = os.path.join(exp, fn)
+                        self.wm_logo_lbl.text = f'Logo: {fn}'
+                        self.save_wm_settings()
+                        self.update_status(f'Logo dipilih: {fn}', False, is_success=True)
+                        return
+        self.update_status('Simpan file logo (.png/.jpg) di folder Pictures atau Download.', True)
 
-        def _confirm_logo(inst):
-            if fc.selection:
-                chosen = fc.selection[0]
-                if os.path.isfile(chosen):
-                    self.wm_logo_path = chosen
-                    self.wm_logo_lbl.text = f'Logo: {os.path.basename(chosen)}'
-                    self.save_wm_settings()
-                    modal.dismiss()
-                    self.update_status(f'Logo dipilih: {os.path.basename(chosen)}', False, is_success=True)
+    def _copy_android_uri_to_logo(self, uri):
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            resolver = PythonActivity.mActivity.getContentResolver()
+            inp_stream = resolver.openInputStream(uri)
+            if inp_stream is None:
+                raise RuntimeError('Stream gambar kosong.')
 
-        btn_pick.bind(on_press=_confirm_logo)
-        box.add_widget(btn_pick)
-        modal.add_widget(box)
-        modal.open()
+            data_dir = self.user_data_dir if hasattr(self, 'user_data_dir') else '.'
+            dest_path = os.path.join(data_dir, 'custom_watermark_logo.png')
+            buf = bytearray()
+            while True:
+                b = inp_stream.read()
+                if b == -1:
+                    break
+                buf.append(b & 0xFF)
+            inp_stream.close()
+
+            with open(dest_path, 'wb') as f:
+                f.write(buf)
+
+            def _ui_done(dt):
+                self.wm_logo_path = dest_path
+                self.wm_logo_lbl.text = 'Logo: custom_watermark_logo.png'
+                self.save_wm_settings()
+                self.update_status('Logo berhasil dimuat dari Galeri!', False, is_success=True)
+
+            Clock.schedule_once(_ui_done)
+        except Exception as e:
+            Clock.schedule_once(lambda dt: self.update_status(f'Gagal membaca logo: {str(e)[:70]}', True))
 
     def on_sub_style_selected(self, spinner, text):
         style_key = self.sub_style_map.get(text, 'none')
@@ -1217,86 +905,68 @@ class YTClipperProAI(App):
             daemon=True
         ).start()
 
-    def _extract_json3_subtitles(self, url):
-        client_profiles = [
-            ['android', 'web'],
-            None,
-            ['tv_embedded', 'mweb'],
-        ]
-        last_err = None
-        for clients in client_profiles:
-            ydl_opts = {
-                'skip_download': True,
-                'ignore_no_formats_error': True,
-                'check_formats': False,
-                'writesubtitles': True,
-                'writeautomaticsub': True,
-                'subtitleslangs': ['id', 'en'],
-                'socket_timeout': 25,
-                'retries': 3,
-                'logger': LiveLogger(lambda m: None),
-            }
-            if clients is not None:
-                ydl_opts['extractor_args'] = {'youtube': {'player_client': clients}}
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=False)
-                    title = info.get('title', 'Video YouTube')
-                    duration = info.get('duration', 0)
-
-                    subs = info.get('subtitles') or {}
-                    auto_subs = info.get('automatic_captions') or {}
-                    chosen_tracks = None
-                    for lang in ['id', 'en']:
-                        if lang in subs and subs[lang]:
-                            chosen_tracks = subs[lang]
-                            break
-                        if lang in auto_subs and auto_subs[lang]:
-                            chosen_tracks = auto_subs[lang]
-                            break
-                    if not chosen_tracks:
-                        for tracks in list(subs.values()) + list(auto_subs.values()):
-                            if tracks:
-                                chosen_tracks = tracks
-                                break
-                    if not chosen_tracks:
-                        raise RuntimeError('Video ini tidak memiliki subtitle/transkrip otomatis.')
-
-                    json3_url = None
-                    for tr in chosen_tracks:
-                        if tr.get('ext') == 'json3':
-                            json3_url = tr.get('url')
-                            break
-                    if not json3_url:
-                        json3_url = chosen_tracks[0].get('url')
-
-                    raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
-                    return title, duration, raw_data
-            except Exception as e:
-                last_err = e
-                if 'tidak memiliki subtitle' in str(e):
-                    raise
-        raise last_err or RuntimeError('Gagal mengambil data transkrip YouTube.')
-
     def fetch_transcript_text(self, url):
-        title, duration, raw_data = self._extract_json3_subtitles(url)
-        lines = []
-        try:
-            parsed = json.loads(raw_data)
-            for ev in parsed.get('events', []):
-                t_ms = ev.get('tStartMs', 0)
-                segs = ev.get('segs', [])
-                txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
-                if txt:
-                    lines.append(f'[{self.sec_to_mmss(t_ms / 1000.0)}] {txt}')
-        except Exception:
-            clean_txt = re.sub(r'<[^>]+>', ' ', raw_data)
-            lines.append(clean_txt[:15000])
+        ydl_opts = {
+            'skip_download': True,
+            'ignore_no_formats_error': True,
+            'check_formats': False,
+            'writesubtitles': True,
+            'writeautomaticsub': True,
+            'subtitleslangs': ['id', 'en'],
+            'socket_timeout': 25,
+            'retries': 3,
+            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+            'logger': LiveLogger(lambda m: None),
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            title = info.get('title', 'Video YouTube')
+            duration = info.get('duration', 0)
 
-        transcript_joined = '\n'.join(lines)
-        if len(transcript_joined) > 18000:
-            transcript_joined = transcript_joined[:18000]
-        return title, duration, transcript_joined
+            subs = info.get('subtitles') or {}
+            auto_subs = info.get('automatic_captions') or {}
+            chosen_tracks = None
+            for lang in ['id', 'en']:
+                if lang in subs and subs[lang]:
+                    chosen_tracks = subs[lang]
+                    break
+                if lang in auto_subs and auto_subs[lang]:
+                    chosen_tracks = auto_subs[lang]
+                    break
+            if not chosen_tracks:
+                for tracks in list(subs.values()) + list(auto_subs.values()):
+                    if tracks:
+                        chosen_tracks = tracks
+                        break
+            if not chosen_tracks:
+                raise RuntimeError('Video ini tidak memiliki subtitle/transkrip otomatis.')
+
+            json3_url = None
+            for tr in chosen_tracks:
+                if tr.get('ext') == 'json3':
+                    json3_url = tr.get('url')
+                    break
+            if not json3_url:
+                json3_url = chosen_tracks[0].get('url')
+
+            raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
+            lines = []
+            try:
+                parsed = json.loads(raw_data)
+                for ev in parsed.get('events', []):
+                    t_ms = ev.get('tStartMs', 0)
+                    segs = ev.get('segs', [])
+                    txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
+                    if txt:
+                        lines.append(f'[{self.sec_to_mmss(t_ms / 1000.0)}] {txt}')
+            except Exception:
+                clean_txt = re.sub(r'<[^>]+>', ' ', raw_data)
+                lines.append(clean_txt[:15000])
+
+            transcript_joined = '\n'.join(lines)
+            if len(transcript_joined) > 18000:
+                transcript_joined = transcript_joined[:18000]
+            return title, duration, transcript_joined
 
     def ydl_http_json(self, ydl_net, url, payload=None, headers=None):
         req_headers = headers or {}
@@ -1403,7 +1073,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.4'
+            'User-Agent': 'YTClipperPro/2.0'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -1436,8 +1106,8 @@ class YTClipperProAI(App):
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
         except Exception as e:
-            friendly_msg = self.format_network_error('Gagal AI', e)
-            Clock.schedule_once(lambda dt: self.fail_ai_ui(friendly_msg))
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
+            Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_clean}'))
 
     def fail_ai_ui(self, msg):
         self.is_busy = False
@@ -1644,31 +1314,66 @@ class YTClipperProAI(App):
         return self._ffmpeg_ass_supported
 
     def run_ffmpeg_encode(self, in_args, filter_args, map_args, final_path):
-        cmd = [
-            'ffmpeg', '-y',
-            *in_args,
-            *filter_args,
-            *map_args,
-            '-c:v', 'libx264',
-            '-preset', 'ultrafast',
-            '-crf', '23',
-            '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac',
-            '-b:a', '128k',
-            '-movflags', '+faststart',
-            final_path
+        encoder_profiles = [
+            ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p'],
+            ['-c:v', 'mpeg4', '-q:v', '5', '-pix_fmt', 'yuv420p'],
         ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        return proc.returncode == 0 and os.path.exists(final_path)
+        last_err = ''
+        for v_opts in encoder_profiles:
+            cmd = [
+                'ffmpeg', '-y',
+                *in_args,
+                *filter_args,
+                *map_args,
+                *v_opts,
+                '-c:a', 'aac',
+                '-b:a', '128k',
+                '-movflags', '+faststart',
+                final_path
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc.returncode == 0 and os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
+                return True, ''
+            last_err = proc.stderr.decode('utf-8', errors='ignore')[-180:]
+        return False, last_err
 
     def fetch_timed_subtitles(self, url, offset_sec=0, end_sec=None):
+        ydl_opts = {
+            'skip_download': True,
+            'ignore_no_formats_error': True,
+            'check_formats': False,
+            'writesubtitles': True,
+            'writeautomaticsub': True,
+            'subtitleslangs': ['id', 'en'],
+            'socket_timeout': 25,
+            'retries': 3,
+            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+            'logger': LiveLogger(lambda m: None),
+        }
         try:
-            _, _, raw_data = self._extract_json3_subtitles(url)
-        except Exception:
-            return []
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                subs = info.get('subtitles') or {}
+                auto_subs = info.get('automatic_captions') or {}
+                chosen_tracks = None
+                for lang in ['id', 'en']:
+                    if lang in subs and subs[lang]:
+                        chosen_tracks = subs[lang]
+                        break
+                    if lang in auto_subs and auto_subs[lang]:
+                        chosen_tracks = auto_subs[lang]
+                        break
+                if not chosen_tracks:
+                    for tracks in list(subs.values()) + list(auto_subs.values()):
+                        if tracks:
+                            chosen_tracks = tracks
+                            break
+                if not chosen_tracks:
+                    return []
 
-        try:
-            parsed = json.loads(raw_data)
+                json3_url = next((tr.get('url') for tr in chosen_tracks if tr.get('ext') == 'json3'), chosen_tracks[0].get('url'))
+                raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
+                parsed = json.loads(raw_data)
         except Exception:
             return []
 
@@ -1704,9 +1409,7 @@ class YTClipperProAI(App):
                 chunks = [' '.join(words[i:i + 5]) for i in range(0, len(words), 5)]
                 step = (en - st) / len(chunks)
                 for c_i, ch in enumerate(chunks):
-                    c_st = st + c_i * step
-                    c_en = st + (c_i + 1) * step
-                    final_cues.append((round(c_st, 2), round(c_en, 2), ch))
+                    final_cues.append((round(st + c_i * step, 2), round(st + (c_i + 1) * step, 2), ch))
             else:
                 final_cues.append((round(st, 2), round(en, 2), txt))
 
@@ -1715,23 +1418,15 @@ class YTClipperProAI(App):
     def fmt_srt_time(self, sec):
         ms = int(round((sec - int(sec)) * 1000))
         total = int(sec)
-        s = total % 60
-        m = (total // 60) % 60
-        h = total // 3600
-        return f'{h:02d}:{m:02d}:{s:02d},{ms:03d}'
+        return f'{total // 3600:02d}:{(total // 60) % 60:02d}:{total % 60:02d},{ms:03d}'
 
     def fmt_ass_time(self, sec):
         cs = int(round((sec - int(sec)) * 100))
         total = int(sec)
-        s = total % 60
-        m = (total // 60) % 60
-        h = total // 3600
-        return f'{h:d}:{m:02d}:{s:02d}.{cs:02d}'
+        return f'{total // 3600:d}:{(total // 60) % 60:02d}:{total % 60:02d}.{cs:02d}'
 
     def write_srt_file(self, cues, srt_path):
-        lines = []
-        for idx, (st, en, txt) in enumerate(cues, start=1):
-            lines.append(f'{idx}\n{self.fmt_srt_time(st)} --> {self.fmt_srt_time(en)}\n{txt}\n')
+        lines = [f'{i}\n{self.fmt_srt_time(st)} --> {self.fmt_srt_time(en)}\n{txt}\n' for i, (st, en, txt) in enumerate(cues, 1)]
         with open(srt_path, 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines))
 
@@ -1745,38 +1440,25 @@ class YTClipperProAI(App):
             'neon_cyber': ('&H00F2E15C', '&H00FF3D8B', '&H802A0845', -1, 1, 4, 2, True),
         }
         prim, outl, back, bold_flag, border_style, out_w, shad_w, upper = styles.get(style_key, styles['clean_white'])
-
         header = (
-            '[Script Info]\n'
-            'ScriptType: v4.00+\n'
-            f'PlayResX: {width}\n'
-            f'PlayResY: {height}\n'
-            'WrapStyle: 0\n\n'
-            '[V4+ Styles]\n'
-            'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, '
+            '[Script Info]\nScriptType: v4.00+\n'
+            f'PlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\n\n'
+            '[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, '
             'Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, '
             'Alignment, MarginL, MarginR, MarginV, Encoding\n'
             f'Style: Default,Arial,{fsize},{prim},&H000000FF,{outl},{back},{bold_flag},0,0,0,100,100,0,0,'
             f'{border_style},{out_w},{shad_w},2,45,45,{margin_v},1\n\n'
-            '[Events]\n'
-            'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+            '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
         )
         events_lines = []
         for st, en, txt in cues:
-            disp = txt.upper() if upper else txt
-            disp = disp.replace('\\', '').replace('{', '(').replace('}', ')')
+            disp = (txt.upper() if upper else txt).replace('\\', '').replace('{', '(').replace('}', ')')
             events_lines.append(f'Dialogue: 0,{self.fmt_ass_time(st)},{self.fmt_ass_time(en)},Default,,0,0,0,,{disp}')
         with open(ass_path, 'w', encoding='utf-8') as f:
             f.write(header + '\n'.join(events_lines) + '\n')
 
     def _create_safe_core_label(self, text, font_size, fg_col, out_col, max_w=None):
-        kwargs = {
-            'text': text,
-            'font_size': font_size,
-            'bold': True,
-            'color': fg_col,
-            'halign': 'center',
-        }
+        kwargs = {'text': text, 'font_size': font_size, 'bold': True, 'color': fg_col, 'halign': 'center'}
         if max_w is not None:
             kwargs['text_size'] = (max_w, None)
         try:
@@ -1793,7 +1475,6 @@ class YTClipperProAI(App):
     def render_subtitle_pngs(self, cues, style_key, width, height, temp_dir, temp_tag):
         done_evt = threading.Event()
         rendered = []
-
         style_cfg = {
             'viral_yellow': ((1.0, 0.90, 0.05, 1.0), (0.0, 0.0, 0.0, 1.0), True),
             'clean_white': ((1.0, 1.0, 1.0, 1.0), (0.06, 0.06, 0.08, 1.0), False),
@@ -1831,13 +1512,7 @@ class YTClipperProAI(App):
         def _render_wm(dt):
             try:
                 png_path = os.path.join(temp_dir, f'{temp_tag}wm_text.png')
-                lbl = self._create_safe_core_label(
-                    wm_text,
-                    fsize,
-                    (1.0, 1.0, 1.0, 0.85),
-                    (0.0, 0.0, 0.0, 0.85),
-                    max_w=None
-                )
+                lbl = self._create_safe_core_label(wm_text, fsize, (1.0, 1.0, 1.0, 0.88), (0.0, 0.0, 0.0, 0.88))
                 if lbl.texture:
                     lbl.texture.save(png_path, flipped=False)
                     result.append(png_path)
@@ -1922,7 +1597,7 @@ class YTClipperProAI(App):
             in_args = [*trim_args, '-i', downloaded_file]
             fc_parts = [f"{base_chain},ass='{esc_ass}'[vsub]"]
             final_v = self.append_watermark_filter(in_args, fc_parts, 'vsub', wm_cfg, out_w, out_h, temp_dir, temp_tag)
-            ok = self.run_ffmpeg_encode(
+            ok, _ = self.run_ffmpeg_encode(
                 in_args,
                 ['-filter_complex', ';'.join(fc_parts)],
                 ['-map', f'[{final_v}]', '-map', '0:a?'],
@@ -1932,7 +1607,8 @@ class YTClipperProAI(App):
                 return f'{out_w}x{out_h} MP4'
 
         if has_cues:
-            png_cues = self.render_subtitle_pngs(cues[:50], sub_style, out_w, out_h, temp_dir, temp_tag)
+            # Batasi maksimal 25 segmen per pass agar RAM Android tetap ringan & tidak crash
+            png_cues = self.render_subtitle_pngs(cues[:25], sub_style, out_w, out_h, temp_dir, temp_tag)
             if png_cues:
                 in_args = [*trim_args, '-i', downloaded_file]
                 fc_parts = [f'{base_chain}[v0]']
@@ -1955,7 +1631,7 @@ class YTClipperProAI(App):
                     last_v = nxt_v
 
                 final_v = self.append_watermark_filter(in_args, fc_parts, last_v, wm_cfg, out_w, out_h, temp_dir, temp_tag)
-                ok = self.run_ffmpeg_encode(
+                ok, _ = self.run_ffmpeg_encode(
                     in_args,
                     ['-filter_complex', ';'.join(fc_parts)],
                     ['-map', f'[{final_v}]', '-map', '0:a?'],
@@ -1967,14 +1643,14 @@ class YTClipperProAI(App):
         in_args = [*trim_args, '-i', downloaded_file]
         fc_parts = [f'{base_chain}[vbase]']
         final_v = self.append_watermark_filter(in_args, fc_parts, 'vbase', wm_cfg, out_w, out_h, temp_dir, temp_tag)
-        ok = self.run_ffmpeg_encode(
+        ok, err_detail = self.run_ffmpeg_encode(
             in_args,
             ['-filter_complex', ';'.join(fc_parts)],
             ['-map', f'[{final_v}]', '-map', '0:a?'],
             final_path
         )
         if not ok:
-            raise RuntimeError('Gagal merender rasio/subtitle/watermark pada perangkat.')
+            raise RuntimeError(f'Render FFmpeg gagal: {err_detail[:75]}')
         return f'{out_w}x{out_h} MP4'
 
     def run_ytdlp(self, url, start, end, s_sec, e_sec, is_cutting, fmt, ratio, sub_style, wm_cfg, prefix):
@@ -1992,15 +1668,12 @@ class YTClipperProAI(App):
 
         sub_cues = []
         if sub_style != 'none':
-            try:
-                self.log_to_ui('Mengambil teks subtitle otomatis...')
-                sub_cues = self.fetch_timed_subtitles(url, s_sec if is_cutting else 0, e_sec if is_cutting else None)
-                if sub_cues:
-                    self.log_to_ui(f'Subtitle ditemukan ({len(sub_cues)} baris)...')
-                else:
-                    self.log_to_ui('Video tanpa subtitle, melanjutkan proses...')
-            except Exception:
-                sub_cues = []
+            self.log_to_ui('Mengambil teks subtitle otomatis...')
+            sub_cues = self.fetch_timed_subtitles(url, s_sec if is_cutting else 0, e_sec if is_cutting else None)
+            if sub_cues:
+                self.log_to_ui(f'Subtitle ditemukan ({len(sub_cues)} baris)...')
+            else:
+                self.log_to_ui('Video tanpa subtitle, melanjutkan proses...')
 
         if fmt == 'm4a':
             fmt_str = 'bestaudio[ext=m4a]/bestaudio/best'
@@ -2065,8 +1738,9 @@ class YTClipperProAI(App):
                             pass
 
         if last_error is not None:
-            friendly_msg = self.format_network_error('Gagal', last_error)
-            Clock.schedule_once(lambda dt: self.finish_ui(friendly_msg, True, 0))
+            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))
+            err_clean = err_clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')
+            Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean[:105]}', True, 0))
             return
 
         try:
@@ -2128,7 +1802,6 @@ class YTClipperProAI(App):
                 proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 if proc.returncode != 0 or not os.path.exists(final_path):
                     raise RuntimeError('Gagal memotong segmen media pada perangkat.')
-
             else:
                 actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
                 desired_name = f'{prefix}{base_title} {res_tag}{actual_ext}'
