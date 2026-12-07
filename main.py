@@ -19,6 +19,46 @@ try:
 except Exception:
     pass
 
+
+def resolve_ffmpeg_binary():
+    # 1. Coba dari imageio-ffmpeg (paling stabil di Android & PC)
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            try:
+                os.chmod(exe, 0o755)
+            except Exception:
+                pass
+            return exe
+    except Exception:
+        pass
+
+    # 2. Coba dari static-ffmpeg
+    try:
+        import static_ffmpeg
+        static_ffmpeg.add_paths()
+    except Exception:
+        pass
+
+    # 3. Coba cari di PATH sistem atau folder native libs Android
+    found = shutil.which('ffmpeg')
+    if found:
+        return found
+
+    if sys.platform.startswith('linux'):
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        for cand in [
+            os.path.join(app_dir, 'ffmpeg'),
+            '/data/data/org.alpispiu.ytclipperpro/files/app/ffmpeg',
+        ]:
+            if os.path.isfile(cand):
+                return cand
+    return 'ffmpeg'
+
+
+FFMPEG_BIN = resolve_ffmpeg_binary()
+
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
@@ -262,7 +302,7 @@ class YTClipperProAI(App):
         self.panel_ai = ModernCard(bg_color=(0.12, 0.11, 0.16, 1))
         ai_top = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
         ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & DAGING[/b]', 11.5, (0.82, 0.72, 1.0, 1), 20, True))
-        zero_dl_lbl = Label(text='Tanpa Unduh Video', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(115), halign='right')
+        zero_dl_lbl = Label(text='Hemat Kuota', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(95), halign='right')
         zero_dl_lbl.bind(size=zero_dl_lbl.setter('text_size'))
         ai_top.add_widget(zero_dl_lbl)
         self.panel_ai.add_widget(ai_top)
@@ -343,7 +383,7 @@ class YTClipperProAI(App):
         self.panel_ai.add_widget(self.btn_analyze_ai)
 
         info_hint = Label(
-            text='Mode Hemat Kuota: AI hanya membaca teks transkrip (~25 KB). Video belum diunduh sampai Anda klik Unduh Klip.',
+            text='AI membaca transkrip teks video (atau judul & deskripsi jika video tidak memiliki subtitle).',
             font_size='10.5sp',
             color=(0.60, 0.63, 0.70, 1),
             size_hint_y=None,
@@ -772,7 +812,6 @@ class YTClipperProAI(App):
                 self.update_status(f'Gagal membuka galeri: {str(e)[:60]}', True)
                 return
 
-        # Fallback otomatis mencari logo di folder Pictures / Download jika bukan di Android
         for folder in ('~/Pictures', '~/Downloads'):
             exp = os.path.expanduser(folder)
             if os.path.isdir(exp):
@@ -897,7 +936,7 @@ class YTClipperProAI(App):
         self.btn_analyze_ai.set_color((0.35, 0.28, 0.48, 1))
         self.btn_analyze_ai.text = f'MEMINDAI TRANSKRIP ({model_id})...'
         self.progress_bar.value = 20
-        self.update_status('Mengambil transkrip ringan (~25 KB, video tidak diunduh)...', False, is_live=True)
+        self.update_status('Mengambil metadata & transkrip (anti-limit)...', False, is_live=True)
 
         threading.Thread(
             target=self.run_ai_pipeline,
@@ -905,68 +944,124 @@ class YTClipperProAI(App):
             daemon=True
         ).start()
 
-    def fetch_transcript_text(self, url):
-        ydl_opts = {
-            'skip_download': True,
-            'ignore_no_formats_error': True,
-            'check_formats': False,
-            'writesubtitles': True,
-            'writeautomaticsub': True,
-            'subtitleslangs': ['id', 'en'],
-            'socket_timeout': 25,
-            'retries': 3,
-            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-            'logger': LiveLogger(lambda m: None),
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            title = info.get('title', 'Video YouTube')
-            duration = info.get('duration', 0)
-
-            subs = info.get('subtitles') or {}
-            auto_subs = info.get('automatic_captions') or {}
-            chosen_tracks = None
-            for lang in ['id', 'en']:
-                if lang in subs and subs[lang]:
-                    chosen_tracks = subs[lang]
-                    break
-                if lang in auto_subs and auto_subs[lang]:
-                    chosen_tracks = auto_subs[lang]
-                    break
-            if not chosen_tracks:
-                for tracks in list(subs.values()) + list(auto_subs.values()):
-                    if tracks:
-                        chosen_tracks = tracks
-                        break
-            if not chosen_tracks:
-                raise RuntimeError('Video ini tidak memiliki subtitle/transkrip otomatis.')
-
-            json3_url = None
-            for tr in chosen_tracks:
-                if tr.get('ext') == 'json3':
-                    json3_url = tr.get('url')
-                    break
-            if not json3_url:
-                json3_url = chosen_tracks[0].get('url')
-
-            raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
-            lines = []
+    def _extract_yt_info_safe(self, url):
+        # Jangan aktifkan writesubtitles/writeautomaticsub di ydl_opts agar yt-dlp
+        # tidak menembak puluhan URL timedtext sekaligus yang memicu HTTP 429!
+        client_sets = [
+            ['tv_embedded', 'ios'],
+            ['visionos', 'android'],
+            ['mweb']
+        ]
+        last_err = None
+        for clients in client_sets:
+            ydl_opts = {
+                'skip_download': True,
+                'ignore_no_formats_error': True,
+                'check_formats': False,
+                'quiet': True,
+                'no_warnings': True,
+                'socket_timeout': 25,
+                'retries': 2,
+                'extractor_args': {'youtube': {'player_client': clients}},
+                'logger': LiveLogger(lambda m: None),
+            }
             try:
-                parsed = json.loads(raw_data)
-                for ev in parsed.get('events', []):
-                    t_ms = ev.get('tStartMs', 0)
-                    segs = ev.get('segs', [])
-                    txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
-                    if txt:
-                        lines.append(f'[{self.sec_to_mmss(t_ms / 1000.0)}] {txt}')
-            except Exception:
-                clean_txt = re.sub(r'<[^>]+>', ' ', raw_data)
-                lines.append(clean_txt[:15000])
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if info:
+                        return info
+            except Exception as e:
+                last_err = e
+                time.sleep(1.0)
+        if last_err:
+            raise last_err
+        raise RuntimeError('Gagal membaca info video YouTube.')
 
-            transcript_joined = '\n'.join(lines)
-            if len(transcript_joined) > 18000:
-                transcript_joined = transcript_joined[:18000]
-            return title, duration, transcript_joined
+    def _fetch_single_subtitle_track(self, track_url):
+        ydl_net = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'socket_timeout': 20})
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+            'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+        }
+        for attempt in range(2):
+            try:
+                req = YdlRequest(track_url, headers=headers)
+                return ydl_net.urlopen(req).read().decode('utf-8', errors='ignore')
+            except Exception as e:
+                if '429' in str(e) and attempt == 0:
+                    time.sleep(2.5)
+                    continue
+                raise
+
+    def _pick_best_track(self, info):
+        subs = info.get('subtitles') or {}
+        auto_subs = info.get('automatic_captions') or {}
+        chosen_tracks = None
+        for lang in ['id', 'en']:
+            if lang in subs and subs[lang]:
+                chosen_tracks = subs[lang]
+                break
+            if lang in auto_subs and auto_subs[lang]:
+                chosen_tracks = auto_subs[lang]
+                break
+        if not chosen_tracks:
+            for tracks in list(subs.values()) + list(auto_subs.values()):
+                if tracks:
+                    chosen_tracks = tracks
+                    break
+        if not chosen_tracks:
+            return None
+        for tr in chosen_tracks:
+            if tr.get('ext') == 'json3':
+                return tr.get('url')
+        return chosen_tracks[0].get('url')
+
+    def fetch_transcript_text(self, url):
+        info = self._extract_yt_info_safe(url)
+        title = info.get('title', 'Video YouTube')
+        duration = info.get('duration', 0)
+        description = (info.get('description') or '')[:2500]
+        chapters = info.get('chapters') or []
+
+        track_url = self._pick_best_track(info)
+        if track_url:
+            try:
+                raw_data = self._fetch_single_subtitle_track(track_url)
+                lines = []
+                try:
+                    parsed = json.loads(raw_data)
+                    for ev in parsed.get('events', []):
+                        t_ms = ev.get('tStartMs', 0)
+                        segs = ev.get('segs', [])
+                        txt = ''.join(s.get('utf8', '') for s in segs).replace('\n', ' ').strip()
+                        if txt:
+                            lines.append(f'[{self.sec_to_mmss(t_ms / 1000.0)}] {txt}')
+                except Exception:
+                    clean_txt = re.sub(r'<[^>]+>', ' ', raw_data)
+                    lines.append(clean_txt[:15000])
+
+                transcript_joined = '\n'.join(lines).strip()
+                if transcript_joined:
+                    if len(transcript_joined) > 18000:
+                        transcript_joined = transcript_joined[:18000]
+                    return title, duration, transcript_joined, True
+            except Exception:
+                # Jika terkena 429 pada endpoint subtitle, jatuh ke mode analisis metadata/chapters
+                pass
+
+        # Fallback cerdas jika video tidak punya transkrip atau subtitle dibatasi 429
+        fallback_lines = [f'Judul Video: {title}', f'Durasi Total: {self.sec_to_mmss(duration)}']
+        if chapters:
+            fallback_lines.append('Daftar Bab (Chapters):')
+            for ch in chapters:
+                st = self.sec_to_mmss(ch.get('start_time', 0))
+                en = self.sec_to_mmss(ch.get('end_time', 0))
+                fallback_lines.append(f'- [{st} - {en}] {ch.get("title", "")}')
+        if description:
+            fallback_lines.append(f'Deskripsi Video:\n{description}')
+        if len(fallback_lines) <= 2 and duration <= 0:
+            raise RuntimeError('Video ini tidak memiliki transkrip maupun informasi bab.')
+        return title, duration, '\n'.join(fallback_lines), False
 
     def ydl_http_json(self, ydl_net, url, payload=None, headers=None):
         req_headers = headers or {}
@@ -1073,7 +1168,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.0'
+            'User-Agent': 'YTClipperPro/2.1'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -1082,15 +1177,16 @@ class YTClipperProAI(App):
 
     def run_ai_pipeline(self, url, api_key, provider, model_id):
         try:
-            title, duration, transcript = self.fetch_transcript_text(url)
-            Clock.schedule_once(lambda dt: self.set_progress(60, f'[{provider}] Menganalisis hook viral & isi daging...'))
+            title, duration, transcript, has_full_subs = self.fetch_transcript_text(url)
+            mode_note = 'transkrip' if has_full_subs else 'chapters & deskripsi'
+            Clock.schedule_once(lambda dt: self.set_progress(60, f'[{provider}] Menganalisis {mode_note}...'))
 
             prompt = (
                 f'Kamu adalah editor video profesional untuk YouTube Shorts, Reels, dan TikTok. '
-                f'Berikut transkrip video berjudul "{title}" (durasi {self.sec_to_mmss(duration)}):\n\n'
+                f'Berikut data video berjudul "{title}" (durasi {self.sec_to_mmss(duration)}):\n\n'
                 f'{transcript}\n\n'
-                f'Temukan 4 potongan segmen terbaik (durasi masing-masing 30-75 detik) yang terdiri dari kategori '
-                f'"VIRAL" (hook emosional/kontroversial/memancing rasa penasaran) dan "DAGING" (ilmu padat/langkah praktis). '
+                f'Temukan 4 potongan segmen terbaik (durasi masing-masing 30-75 detik, pastikan timestamp tidak melebihi durasi total video) '
+                f'yang terdiri dari kategori "VIRAL" (hook emosional/kontroversial/memancing rasa penasaran) dan "DAGING" (ilmu padat/langkah praktis). '
                 f'Balas HANYA dalam format JSON array valid tanpa markdown dengan struktur persis:\n'
                 f'[{{"type": "VIRAL", "title": "Judul Singkat Menarik", "start": "MM:SS", "end": "MM:SS", "reason": "Alasan singkat 1 kalimat"}}]'
             )
@@ -1104,7 +1200,7 @@ class YTClipperProAI(App):
             if not isinstance(clips, list) or len(clips) == 0:
                 raise RuntimeError('AI tidak mengembalikan daftar klip yang valid.')
 
-            Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
+            Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}', has_full_subs))
         except Exception as e:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
             Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_clean}'))
@@ -1117,14 +1213,15 @@ class YTClipperProAI(App):
         self.progress_bar.value = 0
         self.update_status(msg, True)
 
-    def finish_ai_ui(self, clips, model_id):
+    def finish_ai_ui(self, clips, model_id, has_full_subs=True):
         try:
             self.is_busy = False
             self.btn_analyze_ai.disabled = False
             self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
             self.btn_analyze_ai.text = 'ANALISIS ULANG MOMEN VIRAL & DAGING (AI)'
             self.progress_bar.value = 100
-            self.update_status(f'Selesai ({model_id})! Pilih klip di bawah untuk diunduh.', False, is_success=True)
+            extra_info = '' if has_full_subs else ' (Mode Chapters/Deskripsi)'
+            self.update_status(f'Selesai ({model_id}){extra_info}! Pilih klip di bawah.', False, is_success=True)
 
             self.ai_results_box.clear_widgets()
             for idx, clip in enumerate(clips[:6], start=1):
@@ -1306,7 +1403,7 @@ class YTClipperProAI(App):
         if self._ffmpeg_ass_supported is not None:
             return self._ffmpeg_ass_supported
         try:
-            proc = subprocess.run(['ffmpeg', '-hide_banner', '-filters'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.run([FFMPEG_BIN, '-hide_banner', '-filters'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             out = (proc.stdout + proc.stderr).decode('utf-8', errors='ignore')
             self._ffmpeg_ass_supported = (' ass ' in out) or (' subtitles ' in out)
         except Exception:
@@ -1321,7 +1418,7 @@ class YTClipperProAI(App):
         last_err = ''
         for v_opts in encoder_profiles:
             cmd = [
-                'ffmpeg', '-y',
+                FFMPEG_BIN, '-y',
                 *in_args,
                 *filter_args,
                 *map_args,
@@ -1331,49 +1428,23 @@ class YTClipperProAI(App):
                 '-movflags', '+faststart',
                 final_path
             ]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if proc.returncode == 0 and os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
-                return True, ''
-            last_err = proc.stderr.decode('utf-8', errors='ignore')[-180:]
+            try:
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode == 0 and os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
+                    return True, ''
+                last_err = proc.stderr.decode('utf-8', errors='ignore')[-180:]
+            except Exception as e:
+                last_err = str(e)
         return False, last_err
 
     def fetch_timed_subtitles(self, url, offset_sec=0, end_sec=None):
-        ydl_opts = {
-            'skip_download': True,
-            'ignore_no_formats_error': True,
-            'check_formats': False,
-            'writesubtitles': True,
-            'writeautomaticsub': True,
-            'subtitleslangs': ['id', 'en'],
-            'socket_timeout': 25,
-            'retries': 3,
-            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-            'logger': LiveLogger(lambda m: None),
-        }
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                subs = info.get('subtitles') or {}
-                auto_subs = info.get('automatic_captions') or {}
-                chosen_tracks = None
-                for lang in ['id', 'en']:
-                    if lang in subs and subs[lang]:
-                        chosen_tracks = subs[lang]
-                        break
-                    if lang in auto_subs and auto_subs[lang]:
-                        chosen_tracks = auto_subs[lang]
-                        break
-                if not chosen_tracks:
-                    for tracks in list(subs.values()) + list(auto_subs.values()):
-                        if tracks:
-                            chosen_tracks = tracks
-                            break
-                if not chosen_tracks:
-                    return []
-
-                json3_url = next((tr.get('url') for tr in chosen_tracks if tr.get('ext') == 'json3'), chosen_tracks[0].get('url'))
-                raw_data = ydl.urlopen(json3_url).read().decode('utf-8', errors='ignore')
-                parsed = json.loads(raw_data)
+            info = self._extract_yt_info_safe(url)
+            track_url = self._pick_best_track(info)
+            if not track_url:
+                return []
+            raw_data = self._fetch_single_subtitle_track(track_url)
+            parsed = json.loads(raw_data)
         except Exception:
             return []
 
@@ -1607,7 +1678,6 @@ class YTClipperProAI(App):
                 return f'{out_w}x{out_h} MP4'
 
         if has_cues:
-            # Batasi maksimal 25 segmen per pass agar RAM Android tetap ringan & tidak crash
             png_cues = self.render_subtitle_pngs(cues[:25], sub_style, out_w, out_h, temp_dir, temp_tag)
             if png_cues:
                 in_args = [*trim_args, '-i', downloaded_file]
@@ -1663,17 +1733,18 @@ class YTClipperProAI(App):
         temp_tag = f'_tmp_{int(time.time())}_'
         res_tag = f'[{fmt.upper()}]'
         ratio_tag = '' if (ratio == 'asli' or fmt == 'm4a') else f' [{ratio.replace(":", "x").upper()}]'
-        sub_tag = '' if (sub_style == 'none' or fmt == 'm4a') else ' [SUB]'
+        sub_tag = ''
         wm_tag = '' if (not has_wm or fmt == 'm4a') else ' [WM]'
 
         sub_cues = []
         if sub_style != 'none':
-            self.log_to_ui('Mengambil teks subtitle otomatis...')
+            self.log_to_ui('Mengecek ketersediaan subtitle video...')
             sub_cues = self.fetch_timed_subtitles(url, s_sec if is_cutting else 0, e_sec if is_cutting else None)
             if sub_cues:
+                sub_tag = '' if fmt == 'm4a' else ' [SUB]'
                 self.log_to_ui(f'Subtitle ditemukan ({len(sub_cues)} baris)...')
             else:
-                self.log_to_ui('Video tanpa subtitle, melanjutkan proses...')
+                self.log_to_ui('Video tanpa subtitle, mengunduh video tanpa teks...')
 
         if fmt == 'm4a':
             fmt_str = 'bestaudio[ext=m4a]/bestaudio/best'
@@ -1702,6 +1773,7 @@ class YTClipperProAI(App):
                 'overwrites': True,
                 'socket_timeout': 25,
                 'retries': 3,
+                'ffmpeg_location': FFMPEG_BIN,
                 'format': fmt_str,
                 'format_sort': fmt_sort,
                 'logger': LiveLogger(self.log_to_ui),
@@ -1764,10 +1836,10 @@ class YTClipperProAI(App):
                 is_already_m4a = downloaded_file.lower().endswith('.m4a')
                 audio_codec_args = ['-c:a', 'copy'] if is_already_m4a else ['-c:a', 'aac', '-b:a', '192k']
 
-                cmd = ['ffmpeg', '-y', *trim_args, '-i', downloaded_file, '-vn', *audio_codec_args, final_path]
+                cmd = [FFMPEG_BIN, '-y', *trim_args, '-i', downloaded_file, '-vn', *audio_codec_args, final_path]
                 proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 if proc.returncode != 0 or not os.path.exists(final_path):
-                    cmd_fallback = ['ffmpeg', '-y', *trim_args, '-i', downloaded_file, '-vn', '-c:a', 'aac', '-b:a', '192k', final_path]
+                    cmd_fallback = [FFMPEG_BIN, '-y', *trim_args, '-i', downloaded_file, '-vn', '-c:a', 'aac', '-b:a', '192k', final_path]
                     proc = subprocess.run(cmd_fallback, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     if proc.returncode != 0 or not os.path.exists(final_path):
                         raise RuntimeError('Gagal mengekstrak audio M4A pada perangkat.')
@@ -1775,7 +1847,7 @@ class YTClipperProAI(App):
                 if sub_cues:
                     self.write_srt_file(sub_cues, os.path.splitext(final_path)[0] + '.srt')
 
-            elif ratio != 'asli' or (sub_style != 'none' and bool(sub_cues)) or has_wm:
+            elif ratio != 'asli' or bool(sub_cues) or has_wm:
                 self.log_to_ui('Merender rasio, subtitle & watermark via FFmpeg...')
                 desired_name = f'{prefix}{base_title} {res_tag}{ratio_tag}{sub_tag}{wm_tag}{cut_suffix}.mp4'
                 final_path = self.make_unique_path(base_dir, desired_name)
@@ -1791,7 +1863,7 @@ class YTClipperProAI(App):
                 final_path = self.make_unique_path(base_dir, desired_name)
 
                 cmd = [
-                    'ffmpeg', '-y',
+                    FFMPEG_BIN, '-y',
                     '-ss', str(s_sec),
                     '-to', str(e_sec),
                     '-i', downloaded_file,
@@ -1809,7 +1881,8 @@ class YTClipperProAI(App):
                 shutil.move(downloaded_file, final_path)
 
             saved_name = os.path.basename(final_path)
-            Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({actual_res_label}): {saved_name[:38]}', False, 100))
+            no_sub_note = ' (Tanpa subtitle)' if (sub_style != 'none' and not sub_cues and fmt != 'm4a') else ''
+            Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({actual_res_label}){no_sub_note}: {saved_name[:34]}', False, 100))
         except Exception as e:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
