@@ -31,10 +31,9 @@ jobs:
 
       - name: Bundle Static Android ARM64 FFmpeg Binary
         run: |
-          mkdir -p bin
-          wget -q https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-arm64 -O bin/ffmpeg
-          chmod +x bin/ffmpeg
-          ls -lh bin/ffmpeg
+          wget -q https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-arm64 -O ffmpeg_arm64.bin
+          chmod +x ffmpeg_arm64.bin
+          ls -lh ffmpeg_arm64.bin
 
       - name: Install Buildozer & Cython
         run: |
@@ -72,4 +71,3 @@ jobs:
         with:
           name: YT-Clipper-Pro-AI-APK
           path: bin/*.apk
-          
