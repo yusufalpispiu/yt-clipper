@@ -1,8 +1,10 @@
 import json
 import os
+import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -13,40 +15,186 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w')
 
+try:
+    import certifi
+    os.environ.setdefault('SSL_CERT_FILE', certifi.where())
+    os.environ.setdefault('REQUESTS_CA_BUNDLE', certifi.where())
+except Exception:
+    pass
+
 _orig_getaddrinfo = socket.getaddrinfo
+_dns_cache = {}
+_dns_lock = threading.Lock()
 
 
-def _android_native_resolve(host, port, family=0, type=0, proto=0, flags=0):
+def _bind_android_internet_network():
+    """Mengikat proses native Python ke jaringan internet aktif (mengatasi Dual-SIM VoLTE pada Android)."""
     try:
         from jnius import autoclass
-        InetAddress = autoclass('java.net.InetAddress')
-        addrs = InetAddress.getAllByName(host)
-        results = []
-        for addr in addrs:
-            ip = addr.getHostAddress()
-            if not ip:
-                continue
-            fam = socket.AF_INET6 if ':' in ip else socket.AF_INET
-            if family not in (0, socket.AF_UNSPEC) and fam != family:
-                continue
-            results.extend(_orig_getaddrinfo(ip, port, fam, type, proto, flags))
-        return results
+        PythonActivity = autoclass('org.kivy.android.PythonActivity')
+        Context = autoclass('android.content.Context')
+        activity = PythonActivity.mActivity
+        if activity is None:
+            return False
+        cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE)
+        if cm is None:
+            return False
+
+        chosen_net = None
+        try:
+            all_nets = cm.getAllNetworks()
+            for net in all_nets:
+                caps = cm.getNetworkCapabilities(net)
+                if caps is not None and caps.hasCapability(12):  # NET_CAPABILITY_INTERNET
+                    chosen_net = net
+                    if caps.hasCapability(16):  # NET_CAPABILITY_VALIDATED
+                        break
+        except Exception:
+            chosen_net = None
+
+        if chosen_net is None:
+            chosen_net = cm.getActiveNetwork()
+
+        if chosen_net is not None:
+            cm.bindProcessToNetwork(chosen_net)
+            return True
     except Exception:
+        pass
+    return False
+
+
+def _parse_dns_name(buf, offset):
+    labels = []
+    jumped = False
+    orig_offset = offset
+    steps = 0
+    while offset < len(buf) and steps < 64:
+        steps += 1
+        length = buf[offset]
+        if length == 0:
+            if not jumped:
+                orig_offset = offset + 1
+            break
+        if (length & 0xC0) == 0xC0:
+            if offset + 1 >= len(buf):
+                break
+            ptr = ((length & 0x3F) << 8) | buf[offset + 1]
+            if not jumped:
+                orig_offset = offset + 2
+            offset = ptr
+            jumped = True
+        else:
+            offset += 1
+            labels.append(buf[offset:offset + length].decode('ascii', errors='ignore'))
+            offset += length
+            if not jumped:
+                orig_offset = offset
+    return '.'.join(labels), orig_offset
+
+
+def _query_udp_dns_server(host, qtype, dns_ip):
+    txid = random.randint(0, 65535)
+    header = struct.pack('!HHHHHH', txid, 0x0100, 1, 0, 0, 0)
+    qname = b''.join(bytes([len(p)]) + p.encode('ascii') for p in host.strip('.').split('.')) + b'\x00'
+    question = struct.pack('!HH', qtype, 1)
+    packet = header + qname + question
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(3.5)
+    try:
+        sock.sendto(packet, (dns_ip, 53))
+        resp, _ = sock.recvfrom(2048)
+    finally:
+        sock.close()
+
+    if len(resp) < 12:
+        return []
+    r_txid, _, qdcount, ancount, _, _ = struct.unpack('!HHHHHH', resp[:12])
+    if r_txid != txid or ancount == 0:
         return []
 
+    pos = 12
+    for _ in range(qdcount):
+        _, pos = _parse_dns_name(resp, pos)
+        pos += 4
 
-def _safe_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    ips = []
+    for _ in range(ancount):
+        if pos >= len(resp):
+            break
+        _, pos = _parse_dns_name(resp, pos)
+        if pos + 10 > len(resp):
+            break
+        rtype, _, _, rdlength = struct.unpack('!HHIH', resp[pos:pos + 10])
+        pos += 10
+        rdata = resp[pos:pos + rdlength]
+        pos += rdlength
+        if rtype == 1 and rdlength == 4:
+            ips.append((socket.AF_INET, socket.inet_ntop(socket.AF_INET, rdata)))
+        elif rtype == 28 and rdlength == 16:
+            ips.append((socket.AF_INET6, socket.inet_ntop(socket.AF_INET6, rdata)))
+    return ips
+
+
+def _udp_dns_resolve(host, port, family=0, type=0, proto=0):
+    now = time.time()
+    with _dns_lock:
+        cached = _dns_cache.get(host)
+        if cached and (now - cached[0]) < 300:
+            resolved_ips = cached[1]
+        else:
+            resolved_ips = None
+
+    if resolved_ips is None:
+        resolved_ips = []
+        qtypes = [1] if family == socket.AF_INET else ([28] if family == socket.AF_INET6 else [1, 28])
+        for dns_ip in ('8.8.8.8', '1.1.1.1'):
+            for qt in qtypes:
+                try:
+                    found = _query_udp_dns_server(host, qt, dns_ip)
+                    for item in found:
+                        if item not in resolved_ips:
+                            resolved_ips.append(item)
+                except Exception:
+                    pass
+            if resolved_ips:
+                break
+        if resolved_ips:
+            with _dns_lock:
+                _dns_cache[host] = (now, resolved_ips)
+
+    if not resolved_ips:
+        return []
+
+    port_num = int(port) if port is not None else 0
+    socktypes = [type] if type else [socket.SOCK_STREAM, socket.SOCK_DGRAM]
+    results = []
+    for fam, ip in resolved_ips:
+        if family not in (0, socket.AF_UNSPEC) and fam != family:
+            continue
+        for st in socktypes:
+            pr = proto if proto else (socket.IPPROTO_TCP if st == socket.SOCK_STREAM else socket.IPPROTO_UDP)
+            sa = (ip, port_num) if fam == socket.AF_INET else (ip, port_num, 0, 0)
+            results.append((fam, st, pr, '', sa))
+    return results
+
+
+def _smart_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     try:
         return _orig_getaddrinfo(host, port, family, type, proto, flags)
     except socket.gaierror:
         if host and not isinstance(host, bytes):
-            native_res = _android_native_resolve(host, port, family, type, proto, flags)
-            if native_res:
-                return native_res
+            _bind_android_internet_network()
+            try:
+                return _orig_getaddrinfo(host, port, family, type, proto, flags)
+            except socket.gaierror:
+                udp_res = _udp_dns_resolve(host, port, family, type, proto)
+                if udp_res:
+                    return udp_res
         raise
 
 
-socket.getaddrinfo = _safe_getaddrinfo
+socket.getaddrinfo = _smart_getaddrinfo
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -181,6 +329,8 @@ class YTClipperProAI(App):
             saved_wm_text = ''
 
         self.request_android_permissions()
+        if platform == 'android':
+            Clock.schedule_once(lambda dt: _bind_android_internet_network(), 0.5)
 
         root = ScrollView(do_scroll_x=False)
         self.main_box = BoxLayout(
@@ -593,9 +743,9 @@ class YTClipperProAI(App):
         self.main_box.add_widget(self.dl_btn)
 
         # --- CARD STATUS & PROGRESS ---
-        card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
+        self.card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
         self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(10))
-        card_status.add_widget(self.progress_bar)
+        self.card_status.add_widget(self.progress_bar)
         self.status_label = Label(
             text='Siap. Hasil tersimpan di folder Download/YTClipper.',
             font_size='11.5sp',
@@ -606,8 +756,22 @@ class YTClipperProAI(App):
             valign='middle'
         )
         self.status_label.bind(size=self.status_label.setter('text_size'))
-        card_status.add_widget(self.status_label)
-        self.main_box.add_widget(card_status)
+        self.card_status.add_widget(self.status_label)
+
+        self.net_settings_btn = RoundedButton(
+            text='BUKA PENGATURAN DATA APLIKASI',
+            font_size='11.5sp',
+            bold=True,
+            btn_color=(0.86, 0.42, 0.10, 1),
+            radius=10,
+            size_hint_y=None,
+            height=0,
+            opacity=0,
+            disabled=True
+        )
+        self.net_settings_btn.bind(on_press=self.open_app_network_settings)
+        self.card_status.add_widget(self.net_settings_btn)
+        self.main_box.add_widget(self.card_status)
 
         self.update_badge()
         root.add_widget(self.main_box)
@@ -624,6 +788,44 @@ class YTClipperProAI(App):
                 ])
             except Exception:
                 pass
+
+    def open_app_network_settings(self, instance):
+        if platform != 'android':
+            self.update_status('Pengaturan ini hanya tersedia di perangkat Android.', True)
+            return
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            Intent = autoclass('android.content.Intent')
+            Settings = autoclass('android.provider.Settings')
+            Uri = autoclass('android.net.Uri')
+
+            activity = PythonActivity.mActivity
+            pkg_uri = Uri.parse(f'package:{activity.getPackageName()}')
+            intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg_uri)
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            activity.startActivity(intent)
+        except Exception as e:
+            self.update_status(f'Buka Pengaturan HP > Aplikasi > YT Clipper Pro AI > Penggunaan Data ({str(e)[:40]})', True)
+
+    def format_network_error(self, prefix_label, raw_err):
+        clean = re.sub(r'\x1b\[[0-9;]*m', '', str(raw_err))
+        clean = clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')
+        low = clean.lower()
+        is_os_blocked = (
+            'errno 1' in low
+            or 'operation not permitted' in low
+            or 'errno 7' in low
+            or 'no address associated with hostname' in low
+            or 'network is unreachable' in low
+        )
+        if is_os_blocked:
+            return (
+                'Koneksi/DNS ditolak OS Android. Matikan Private DNS/VPN/Penghemat Data '
+                'atau izinkan Wi-Fi & Data Seluler untuk aplikasi ini.',
+                True
+            )
+        return f'{prefix_label}: {clean[:155]}', False
 
     def make_lbl(self, text, size, color, height, markup=False):
         lbl = Label(text=text, markup=markup, font_size=f'{size}sp', color=color, size_hint_y=None, height=dp(height), halign='left')
@@ -870,6 +1072,9 @@ class YTClipperProAI(App):
             counter += 1
         return candidate
 
+    def is_valid_youtube_url(self, url):
+        return bool(re.match(r'^https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/.+', url.strip(), re.IGNORECASE))
+
     def start_ai_analysis(self, instance):
         if self.is_busy:
             return
@@ -881,9 +1086,15 @@ class YTClipperProAI(App):
         if not url:
             self.update_status('Masukkan tautan video YouTube dahulu!', True)
             return
+        if not self.is_valid_youtube_url(url):
+            self.update_status('Tautan tidak valid! Gunakan link youtube.com atau youtu.be.', True)
+            return
         if not api_key:
             self.update_status(f'Masukkan API Key {provider} lalu klik Simpan Key!', True)
             return
+
+        if platform == 'android':
+            _bind_android_internet_network()
 
         self.is_busy = True
         self.btn_analyze_ai.disabled = True
@@ -1084,7 +1295,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.0'
+            'User-Agent': 'YTClipperPro/2.1'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -1117,17 +1328,16 @@ class YTClipperProAI(App):
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
         except Exception as e:
-            err_msg = re.sub(r'\x1b\[[0-9;]*m', '', str(e))
-            err_msg = err_msg.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')[:165]
-            Clock.schedule_once(lambda dt: self.fail_ai_ui(f'Gagal AI: {err_msg}'))
+            friendly_msg, show_btn = self.format_network_error('Gagal AI', e)
+            Clock.schedule_once(lambda dt: self.fail_ai_ui(friendly_msg, show_btn))
 
-    def fail_ai_ui(self, msg):
+    def fail_ai_ui(self, msg, show_net_btn=False):
         self.is_busy = False
         self.btn_analyze_ai.disabled = False
         self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
         self.btn_analyze_ai.text = 'ANALISIS MOMEN VIRAL & DAGING (AI)'
         self.progress_bar.value = 0
-        self.update_status(msg, True)
+        self.update_status(msg, True, show_net_btn=show_net_btn)
 
     def finish_ai_ui(self, clips, model_id):
         try:
@@ -1275,9 +1485,15 @@ class YTClipperProAI(App):
         if not url:
             self.update_status('Masukkan tautan video YouTube dahulu!', True)
             return
+        if not self.is_valid_youtube_url(url):
+            self.update_status('Tautan tidak valid! Gunakan link youtube.com atau youtu.be.', True)
+            return
         if (start and not end) or (not start and end):
             self.update_status('Isi kedua waktu (Mulai & Selesai) atau kosongkan.', True)
             return
+
+        if platform == 'android':
+            _bind_android_internet_network()
 
         is_cutting = bool(start and end)
         s_sec, e_sec = 0, 0
@@ -1448,6 +1664,27 @@ class YTClipperProAI(App):
         with open(ass_path, 'w', encoding='utf-8') as f:
             f.write(header + '\n'.join(events_lines) + '\n')
 
+    def _create_safe_core_label(self, text, font_size, fg_col, out_col, max_w=None):
+        kwargs = {
+            'text': text,
+            'font_size': font_size,
+            'bold': True,
+            'color': fg_col,
+            'halign': 'center',
+        }
+        if max_w is not None:
+            kwargs['text_size'] = (max_w, None)
+        try:
+            lbl = CoreLabel(**kwargs, outline_width=3, outline_color=out_col)
+            lbl.refresh()
+            if lbl.texture:
+                return lbl
+        except Exception:
+            pass
+        lbl = CoreLabel(**kwargs)
+        lbl.refresh()
+        return lbl
+
     def render_subtitle_pngs(self, cues, style_key, width, height, temp_dir, temp_tag):
         done_evt = threading.Event()
         rendered = []
@@ -1467,17 +1704,7 @@ class YTClipperProAI(App):
                 for idx, (st, en, txt) in enumerate(cues):
                     disp = txt.upper() if upper else txt
                     png_path = os.path.join(temp_dir, f'{temp_tag}sub_{idx}.png')
-                    lbl = CoreLabel(
-                        text=disp,
-                        font_size=fsize,
-                        bold=True,
-                        color=fg_col,
-                        outline_width=3,
-                        outline_color=out_col,
-                        halign='center',
-                        text_size=(max_w, None)
-                    )
-                    lbl.refresh()
+                    lbl = self._create_safe_core_label(disp, fsize, fg_col, out_col, max_w=max_w)
                     if lbl.texture:
                         lbl.texture.save(png_path, flipped=False)
                         pw, ph = lbl.texture.size
@@ -1499,15 +1726,13 @@ class YTClipperProAI(App):
         def _render_wm(dt):
             try:
                 png_path = os.path.join(temp_dir, f'{temp_tag}wm_text.png')
-                lbl = CoreLabel(
-                    text=wm_text,
-                    font_size=fsize,
-                    bold=True,
-                    color=(1.0, 1.0, 1.0, 0.85),
-                    outline_width=2,
-                    outline_color=(0.0, 0.0, 0.0, 0.85)
+                lbl = self._create_safe_core_label(
+                    wm_text,
+                    fsize,
+                    (1.0, 1.0, 1.0, 0.85),
+                    (0.0, 0.0, 0.0, 0.85),
+                    max_w=None
                 )
-                lbl.refresh()
                 if lbl.texture:
                     lbl.texture.save(png_path, flipped=False)
                     result.append(png_path)
@@ -1698,7 +1923,7 @@ class YTClipperProAI(App):
                 'noplaylist': True,
                 'overwrites': True,
                 'socket_timeout': 25,
-                'retries': 2,
+                'retries': 3,
                 'format': fmt_str,
                 'format_sort': fmt_sort,
                 'logger': LiveLogger(self.log_to_ui),
@@ -1735,9 +1960,8 @@ class YTClipperProAI(App):
                             pass
 
         if last_error is not None:
-            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))
-            err_clean = err_clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')[:165]
-            Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean}', True, 0))
+            friendly_msg, show_btn = self.format_network_error('Gagal', last_error)
+            Clock.schedule_once(lambda dt: self.finish_ui(friendly_msg, True, 0, show_net_btn=show_btn))
             return
 
         try:
@@ -1819,7 +2043,7 @@ class YTClipperProAI(App):
                     except Exception:
                         pass
 
-    def update_status(self, msg, is_error, is_live=False, is_success=False):
+    def update_status(self, msg, is_error, is_live=False, is_success=False, show_net_btn=False):
         self.status_label.text = msg
         if is_error:
             self.status_label.color = (1.0, 0.35, 0.38, 1)
@@ -1830,13 +2054,22 @@ class YTClipperProAI(App):
         else:
             self.status_label.color = (0.75, 0.78, 0.85, 1)
 
-    def finish_ui(self, msg, is_error, prog_val=0):
+        if show_net_btn:
+            self.net_settings_btn.height = dp(38)
+            self.net_settings_btn.opacity = 1
+            self.net_settings_btn.disabled = False
+        else:
+            self.net_settings_btn.height = 0
+            self.net_settings_btn.opacity = 0
+            self.net_settings_btn.disabled = True
+
+    def finish_ui(self, msg, is_error, prog_val=0, show_net_btn=False):
         self.is_busy = False
         self.dl_btn.disabled = False
         self.dl_btn.set_color((0.90, 0.15, 0.22, 1))
         self.dl_btn.text = 'MULAI UNDUH SEKARANG'
         self.progress_bar.value = prog_val
-        self.update_status(msg, is_error, is_success=not is_error)
+        self.update_status(msg, is_error, is_success=not is_error, show_net_btn=show_net_btn)
 
 
 if __name__ == '__main__':
