@@ -1,0 +1,13 @@
+# Render — deploy gratis (web service, Docker)
+# Cara: buat Web Service baru di dashboard.render.com, pilih repo ini,
+# Runtime: Docker, lalu Render membaca file ini.
+services:
+  - type: web
+    name: yt-clipper-server
+    env: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 8000
