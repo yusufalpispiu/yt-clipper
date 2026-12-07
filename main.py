@@ -28,7 +28,7 @@ _dns_lock = threading.Lock()
 
 
 def _bind_android_internet_network():
-    """Mengikat proses native Python ke jaringan internet aktif (mengatasi Dual-SIM VoLTE pada Android)."""
+    """Mengikat proses native Python ke jaringan internet aktif pada Android."""
     try:
         from jnius import autoclass
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
@@ -330,7 +330,7 @@ class YTClipperProAI(App):
 
         self.request_android_permissions()
         if platform == 'android':
-            Clock.schedule_once(lambda dt: _bind_android_internet_network(), 0.5)
+            Clock.schedule_once(lambda dt: _bind_android_internet_network(), 0.4)
 
         root = ScrollView(do_scroll_x=False)
         self.main_box = BoxLayout(
@@ -757,20 +757,6 @@ class YTClipperProAI(App):
         )
         self.status_label.bind(size=self.status_label.setter('text_size'))
         self.card_status.add_widget(self.status_label)
-
-        self.net_settings_btn = RoundedButton(
-            text='BUKA PENGATURAN DATA APLIKASI',
-            font_size='11.5sp',
-            bold=True,
-            btn_color=(0.86, 0.42, 0.10, 1),
-            radius=10,
-            size_hint_y=None,
-            height=0,
-            opacity=0,
-            disabled=True
-        )
-        self.net_settings_btn.bind(on_press=self.open_app_network_settings)
-        self.card_status.add_widget(self.net_settings_btn)
         self.main_box.add_widget(self.card_status)
 
         self.update_badge()
@@ -781,51 +767,21 @@ class YTClipperProAI(App):
         if platform == 'android':
             try:
                 from android.permissions import Permission, request_permissions
-                request_permissions([
-                    Permission.INTERNET,
+                perms = [
                     Permission.WRITE_EXTERNAL_STORAGE,
-                    Permission.READ_EXTERNAL_STORAGE
-                ])
+                    Permission.READ_EXTERNAL_STORAGE,
+                ]
+                for extra in ('READ_MEDIA_VIDEO', 'READ_MEDIA_IMAGES', 'READ_MEDIA_AUDIO'):
+                    if hasattr(Permission, extra):
+                        perms.append(getattr(Permission, extra))
+                request_permissions(perms)
             except Exception:
                 pass
-
-    def open_app_network_settings(self, instance):
-        if platform != 'android':
-            self.update_status('Pengaturan ini hanya tersedia di perangkat Android.', True)
-            return
-        try:
-            from jnius import autoclass
-            PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            Intent = autoclass('android.content.Intent')
-            Settings = autoclass('android.provider.Settings')
-            Uri = autoclass('android.net.Uri')
-
-            activity = PythonActivity.mActivity
-            pkg_uri = Uri.parse(f'package:{activity.getPackageName()}')
-            intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg_uri)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            activity.startActivity(intent)
-        except Exception as e:
-            self.update_status(f'Buka Pengaturan HP > Aplikasi > YT Clipper Pro AI > Penggunaan Data ({str(e)[:40]})', True)
 
     def format_network_error(self, prefix_label, raw_err):
         clean = re.sub(r'\x1b\[[0-9;]*m', '', str(raw_err))
         clean = clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')
-        low = clean.lower()
-        is_os_blocked = (
-            'errno 1' in low
-            or 'operation not permitted' in low
-            or 'errno 7' in low
-            or 'no address associated with hostname' in low
-            or 'network is unreachable' in low
-        )
-        if is_os_blocked:
-            return (
-                'Koneksi/DNS ditolak OS Android. Matikan Private DNS/VPN/Penghemat Data '
-                'atau izinkan Wi-Fi & Data Seluler untuk aplikasi ini.',
-                True
-            )
-        return f'{prefix_label}: {clean[:155]}', False
+        return f'{prefix_label}: {clean[:155]}'
 
     def make_lbl(self, text, size, color, height, markup=False):
         lbl = Label(text=text, markup=markup, font_size=f'{size}sp', color=color, size_hint_y=None, height=dp(height), halign='left')
@@ -1295,7 +1251,7 @@ class YTClipperProAI(App):
         headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {api_key}',
-            'User-Agent': 'YTClipperPro/2.1'
+            'User-Agent': 'YTClipperPro/2.2'
         }
         code, res_json = self.ydl_http_json(ydl_net, endpoint, payload=payload, headers=headers)
         if code != 200 or 'choices' not in res_json:
@@ -1328,16 +1284,16 @@ class YTClipperProAI(App):
 
             Clock.schedule_once(lambda dt: self.finish_ai_ui(clips, f'{provider} • {used_model}'))
         except Exception as e:
-            friendly_msg, show_btn = self.format_network_error('Gagal AI', e)
-            Clock.schedule_once(lambda dt: self.fail_ai_ui(friendly_msg, show_btn))
+            friendly_msg = self.format_network_error('Gagal AI', e)
+            Clock.schedule_once(lambda dt: self.fail_ai_ui(friendly_msg))
 
-    def fail_ai_ui(self, msg, show_net_btn=False):
+    def fail_ai_ui(self, msg):
         self.is_busy = False
         self.btn_analyze_ai.disabled = False
         self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
         self.btn_analyze_ai.text = 'ANALISIS MOMEN VIRAL & DAGING (AI)'
         self.progress_bar.value = 0
-        self.update_status(msg, True, show_net_btn=show_net_btn)
+        self.update_status(msg, True)
 
     def finish_ai_ui(self, clips, model_id):
         try:
@@ -1960,8 +1916,8 @@ class YTClipperProAI(App):
                             pass
 
         if last_error is not None:
-            friendly_msg, show_btn = self.format_network_error('Gagal', last_error)
-            Clock.schedule_once(lambda dt: self.finish_ui(friendly_msg, True, 0, show_net_btn=show_btn))
+            friendly_msg = self.format_network_error('Gagal', last_error)
+            Clock.schedule_once(lambda dt: self.finish_ui(friendly_msg, True, 0))
             return
 
         try:
@@ -2043,7 +1999,7 @@ class YTClipperProAI(App):
                     except Exception:
                         pass
 
-    def update_status(self, msg, is_error, is_live=False, is_success=False, show_net_btn=False):
+    def update_status(self, msg, is_error, is_live=False, is_success=False):
         self.status_label.text = msg
         if is_error:
             self.status_label.color = (1.0, 0.35, 0.38, 1)
@@ -2054,22 +2010,13 @@ class YTClipperProAI(App):
         else:
             self.status_label.color = (0.75, 0.78, 0.85, 1)
 
-        if show_net_btn:
-            self.net_settings_btn.height = dp(38)
-            self.net_settings_btn.opacity = 1
-            self.net_settings_btn.disabled = False
-        else:
-            self.net_settings_btn.height = 0
-            self.net_settings_btn.opacity = 0
-            self.net_settings_btn.disabled = True
-
-    def finish_ui(self, msg, is_error, prog_val=0, show_net_btn=False):
+    def finish_ui(self, msg, is_error, prog_val=0):
         self.is_busy = False
         self.dl_btn.disabled = False
         self.dl_btn.set_color((0.90, 0.15, 0.22, 1))
         self.dl_btn.text = 'MULAI UNDUH SEKARANG'
         self.progress_bar.value = prog_val
-        self.update_status(msg, is_error, is_success=not is_error, show_net_btn=show_net_btn)
+        self.update_status(msg, is_error, is_success=not is_error)
 
 
 if __name__ == '__main__':
