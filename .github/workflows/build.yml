@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -10,45 +10,40 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Install Buildozer and Patch Config
+      - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip python3-setuptools patch autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake gettext
+
+      - name: Install Buildozer & Cython
+        run: |
           pip install --upgrade pip
           pip install buildozer cython==0.29.36 virtualenv packaging
-          python3 -c '
-          import buildozer, os
-          path = os.path.join(os.path.dirname(buildozer.__file__), "targets", "android.py")
-          txt = open(path).read()
-          txt = txt.replace("sorted(available_v_build_tools)[-1]", "__import__(\"packaging.version\").version.Version(\"34.0.0\")")
-          txt = txt.replace("38.0.0rc1", "34.0.0")
-          open(path, "w").write(txt)
-          spec = open("buildozer.spec").read()
-          spec = spec.replace("python33.11.6", "python3==3.11.6").replace("hostpython33.11.6", "hostpython3==3.11.6")
-          open("buildozer.spec", "w").write(spec)
-          '
 
-      - name: Build APK with Buildozer
+      - name: Build Debug APK
         run: |
-          buildozer -v android debug
+          yes | buildozer -v android debug
+
+      - name: Verify INTERNET Permission Inside APK
+        run: |
+          APK_FILE=$(ls bin/*.apk | head -n 1)
+          echo "Memeriksa manifest di $APK_FILE..."
+          AAPT_BIN=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name aapt | head -n 1)
+          if [ -n "$AAPT_BIN" ]; then
+            "$AAPT_BIN" dump permissions "$APK_FILE"
+            "$AAPT_BIN" dump permissions "$APK_FILE" | grep -q "android.permission.INTERNET"
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YT-Clipper-APK
+          name: YT-Clipper-Pro-AI-APK
           path: bin/*.apk
-          
