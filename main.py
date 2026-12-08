@@ -157,6 +157,27 @@ def resolve_ffmpeg_binary():
                         if _ffmpeg_works(cand):
                             _diag_log('DIRECT OK: %s (dipakai langsung, tanpa copy)' % (cand,))
                             os.environ['PATH'] = native_dir + os.pathsep + os.environ.get('PATH', '')
+                            # FIX v7: supaya yt-dlp juga menemukan ffmpeg
+                            # lewat PATH (cadangan kalau ContextVar v4 tidak
+                            # terlihat di thread lain): symlink 'ffmpeg' ->
+                            # binary ini di exec_dir, lalu exec_dir di-PATH.
+                            # (PATH saja tidak cukup selama namanya
+                            # libffmpeg.so — which('ffmpeg') butuh nama
+                            # persis 'ffmpeg'.) Symlink dibuat ulang tiap
+                            # kali supaya tidak basi kalau nativeLibraryDir
+                            # berubah setelah update aplikasi. Dieksekusi
+                            # lewat symlink tetap menjalankan target di
+                            # nativeLibraryDir (boleh exec), bukan filenya.
+                            try:
+                                _ff_link = os.path.join(exec_dir, 'ffmpeg')
+                                if os.path.islink(_ff_link) or os.path.exists(_ff_link):
+                                    os.remove(_ff_link)
+                                os.symlink(cand, _ff_link)
+                                if exec_dir not in os.environ.get('PATH', '').split(os.pathsep):
+                                    os.environ['PATH'] = exec_dir + os.pathsep + os.environ.get('PATH', '')
+                                _diag_log('v7 symlink ffmpeg: %s -> %s' % (_ff_link, cand))
+                            except Exception as _e:
+                                _diag_log('v7 symlink ffmpeg gagal: %r' % (_e,))
                             return cand
                         _diag_log('DIRECT FAIL: %s — coba copy ke %s' % (cand, exec_dir))
                         # 1b. Fallback: copy + tes (cara lama).
@@ -2595,6 +2616,23 @@ class YTClipperProAI(App):
             else:
                 self.log_to_ui('FFmpeg tidak terdeteksi — download file tunggal (tanpa merge).')
 
+        # FIX v7: FFmpeg baru (OpenSSL) mencari CA di OPENSSLDIR bawaan
+        # (/tmp/ffmpeg-deps/ssl) yang TIDAK ADA di HP, jadi https gagal:
+        # download per-klip (FFmpegFD) selalu gagal lalu jatuh ke
+        # download penuh + potong lokal (lambat). Arahkan OpenSSL ke
+        # CA sistem Android yang sudah ada di HP. Variabel ini diwariskan
+        # ke subprocess ffmpeg (yt-dlp FFmpegFD), jadi cukup di-set di
+        # proses aplikasi sebelum download.
+        try:
+            _ca_dir = '/system/etc/security/cacerts'
+            if os.path.isdir(_ca_dir) and os.listdir(_ca_dir):
+                os.environ['SSL_CERT_DIR'] = _ca_dir
+                _diag_log('v7 SSL_CERT_DIR=%s' % (_ca_dir,))
+            else:
+                _diag_log('v7 CA dir tidak ada/kosong: %s' % (_ca_dir,))
+        except Exception as _e:
+            _diag_log('v7 set SSL_CERT_DIR gagal: %r' % (_e,))
+
         # FIX v4: yt-dlp punya cek FFmpeg sendiri untuk download klip
         # (download_ranges = "partially") yang TIDAK melihat
         # ydl_opts['ffmpeg_location']. FFmpegFD.available() membuat
@@ -2677,6 +2715,9 @@ class YTClipperProAI(App):
         last_error = None
         already_cut_by_ydl = False
 
+        # FIX v7: target tinggi (px) untuk perbandingan resolusi.
+        _target_h = 0 if fmt == 'm4a' else {'1080p': 1080, '480p': 480}.get(fmt, 720)
+
         # FIX v6: dua fase dalam satu loop. Fase 1 (hemat kuota): download
         # per-klip via download_ranges di semua jalur — butuh ffmpeg
         # bernetwork (build.yml v6: openssl). Fase 2 (pengaman, perilaku
@@ -2714,12 +2755,25 @@ class YTClipperProAI(App):
                 if _phase_idx > 0:
                     self.log_to_ui(f'Mencoba jalur alternatif YouTube (#{_phase_idx + 1})...')
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
+                    # FIX v7: cek resolusi SEBELUM download. extract_info
+                    # tanpa download tidak buang kuota, tapi info['height']
+                    # sudah berisi tinggi format yang TERPILIH (terbukti:
+                    # profil tv_embedded+android+ios -> 360p, visionos+
+                    # mweb/default -> 720p untuk video yang sama). Kalau
+                    # profil ini cuma kasih 360p padahal user pilih 720p,
+                    # lewati ke profil berikutnya; percobaan TERAKHIR
+                    # selalu di-download (fallback terbaik yang ada).
+                    info = ydl.extract_info(url, download=False)
                     if fmt != 'm4a' and info:
                         src_w = info.get('width') or 0
                         src_h = info.get('height') or 0
                         if src_w and src_h:
                             actual_res_label = f'{src_w}x{src_h} MP4'
+                    if fmt != 'm4a' and info and src_h and _target_h and src_h < _target_h and _attempt_no < len(_attempt_plan) - 1:
+                        self.log_to_ui(f'Jalur ini cuma {src_h}p (target {_target_h}p) — coba jalur lain...')
+                        _diag_log('v7 skip resolusi %dp < target %dp (profil %s, ranges=%s)' % (src_h, _target_h, clients, use_ranges))
+                        continue
+                    ydl.download([url])
                     downloaded_file = ydl.prepare_filename(info)
                     if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
                         downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
