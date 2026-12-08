@@ -60,6 +60,19 @@ jobs:
       # Verifikasi fitur di akhir step HARD FAIL kalau drawtext/OpenSSL
       # OpenSSL tidak ada di binary — supaya CI hijau benar-benar berarti
       # fiturnya ada, bukan cuma file-nya ada (pelajaran dari v2).
+      # FIX v6.2 (9 Des 2026): tambah x264 + --enable-gpl --enable-version3.
+      # Semua klip v8 codec-nya mpeg4 karena FFmpeg HP tanpa libx264;
+      # aplikasi mencoba libx264 dulu lalu fallback ke mpeg4, dan mpeg4
+      # gampang ngeblok. --enable-gpl sekaligus mengembalikan filter
+      # boxblur (filter GPL — v6.1 menonaktifkannya karena tanpa GPL).
+      # --enable-version3 WAJIB kalau GPL + OpenSSL 3.x digabung: configure
+      # mati "OpenSSL >=3.0.0 requires --enable-version3" tanpa itu
+      # (lisensi GPLv3, kompatibel dengan Apache-2.0 OpenSSL 3.x).
+      # x264 butuh STRINGS=llvm-strings (tes endianness configure mencari
+      # "${cross_prefix}strings" yang tidak ada di NDK). Verifikasi akhir
+      # diperluas: config.h (gpl/gplv3/libx264/freetype/harfbuzz/openssl)
+      # + config_components.h (boxblur/drawtext/libx264 encoder) + strings.
+      # Tervalidasi lokal penuh 9 Des 2026 (lihat README_FIX_V9.md).
       # Build FFmpeg DARI SOURCE dengan Android NDK, lalu simpan sebagai
       # libs/arm64-v8a/libffmpeg.so, supaya buildozer.spec
       # (android.add_libs_arm64_v8a) memasukkannya ke lib/arm64-v8a/
@@ -148,6 +161,30 @@ jobs:
           ninja -C hb-build install
           cd /tmp
 
+          # --- x264 (FIX v6.2, 9 Des 2026): encoder H.264 untuk kualitas ---
+          # Semua klip v8 codec-nya mpeg4 (bukan libx264) karena FFmpeg HP
+          # dibangun TANPA libx264 — aplikasi mencoba libx264 dulu lalu
+          # fallback ke mpeg4, dan mpeg4 di bitrate rendah gampang ngeblok.
+          # x264 dibangun dari source (commit 0480cb05, HEAD saat ditulis),
+          # statis, --enable-pic, --disable-cli (hanya libx264.a).
+          # --disable-asm: assembly x264 butuh setup khusus; tanpa asm
+          # tetap benar, hanya sedikit lebih lambat (tidak masalah untuk
+          # encode ultrafast di HP). Configure x264 memakai STRINGS untuk
+          # tes endianness: ia mencari "${cross_prefix}strings"
+          # (aarch64-linux-android24-strings) yang TIDAK ada di NDK —
+          # harus set STRINGS=llvm-strings, kalau tidak configure mati
+          # "endian test failed". PKGCONFIG juga diset eksplisit.
+          # CC/AR/RANLIB/STRIP sudah diset di atas dan dipakai configure.
+          wget -q https://code.videolan.org/videolan/x264/-/archive/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee/x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.gz -O x264.tar.gz
+          tar -xf x264.tar.gz
+          cd x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee
+          export STRINGS=$TOOLCHAIN/bin/llvm-strings
+          export PKGCONFIG=pkg-config
+          ./configure --prefix="$PREFIX" --host=aarch64-linux --sysroot=$TOOLCHAIN/sysroot --enable-static --enable-pic --disable-cli --disable-asm --extra-cflags="-Os -fPIC"
+          make -j$(nproc)
+          make install
+          cd /tmp
+
           # --- FFmpeg 7.1.1 ---
           wget -q https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -O ffmpeg.tar.xz
           tar -xf ffmpeg.tar.xz
@@ -167,9 +204,9 @@ jobs:
             --disable-doc --disable-debug --disable-ffplay \
             --disable-avdevice --disable-postproc \
             --enable-static --disable-shared \
-            --enable-openssl --enable-libfreetype --enable-libharfbuzz \
+            --enable-gpl --enable-version3 --enable-openssl --enable-libfreetype --enable-libharfbuzz --enable-libx264 \
             --enable-protocol=https,http,tls,tcp \
-            --enable-encoder=mpeg4,aac \
+            --enable-encoder=mpeg4,libx264,aac \
             --enable-decoder=h264,aac,mp3,mp4 \
             --enable-filter=scale,crop,boxblur,overlay,format,setsar,fps,drawtext \
             --enable-demuxer=mp4,mov,matroska \
@@ -181,10 +218,40 @@ jobs:
           file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
           file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so | grep -q "ARM aarch64" || (echo "FFmpeg bukan binary Android arm64!" && exit 1)
           test $(stat -c%s $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so) -gt 5000000 || (echo "FFmpeg terlalu kecil, build gagal!" && exit 1)
-          echo "--- verifikasi fitur FFmpeg v6 (drawtext/OpenSSL) ---"
+          echo "--- verifikasi fitur FFmpeg v6.2 (config + strings, HARD FAIL) ---"
+          echo "--- config.h: gpl / gplv3 / libx264 / freetype / harfbuzz / openssl ---"
+          MISSING=""
+          for cfg in CONFIG_GPL CONFIG_GPLV3 CONFIG_LIBX264 CONFIG_LIBFREETYPE CONFIG_LIBHARFBUZZ CONFIG_OPENSSL; do
+            if grep -q "^#define $cfg 1$" config.h; then
+              echo "OK config: $cfg"
+            else
+              echo "HILANG config: $cfg"
+              MISSING="$MISSING $cfg"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "ERROR: config FFmpeg hilang:$MISSING — cek configure (gpl/libx264/freetype/openssl tidak ketemu)."
+            exit 1
+          fi
+          echo "--- config_components.h: boxblur / drawtext / libx264 encoder ---"
+          echo "--- (komponen encoder/decoder/filter/muxer ada di config_components.h,"
+          echo "---  bukan config.h — itu sebabnya cek v6.1 hanya strings saja.) ---"
+          MISSING=""
+          for cfg in CONFIG_BOXBLUR_FILTER CONFIG_DRAWTEXT_FILTER CONFIG_LIBX264_ENCODER; do
+            if grep -q "^#define $cfg 1$" config_components.h; then
+              echo "OK config: $cfg"
+            else
+              echo "HILANG config: $cfg"
+              MISSING="$MISSING $cfg"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "ERROR: komponen FFmpeg hilang:$MISSING — cek configure (filter/encoder tidak aktif)."
+            exit 1
+          fi
           FF_BIN=$GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
           MISSING=""
-          for feat in drawtext OpenSSL; do
+          for feat in libx264 boxblur drawtext OpenSSL; do
             if strings "$FF_BIN" | grep -q "$feat"; then
               echo "OK fitur: $feat"
             else
@@ -193,7 +260,7 @@ jobs:
             fi
           done
           if [ -n "$MISSING" ]; then
-            echo "ERROR: fitur FFmpeg hilang:$MISSING — cek configure (freetype/openssl tidak ketemu)."
+            echo "ERROR: fitur FFmpeg hilang:$MISSING — cek configure (freetype/openssl/x264 tidak ketemu)."
             exit 1
           fi
 
