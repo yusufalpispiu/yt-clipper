@@ -37,12 +37,42 @@ def get_android_exec_dir():
     return home_dir
 
 
+def _diag_path():
+    """Path file log diagnosa FFmpeg (v3). Selalu best-effort, tidak
+    pernah raise — kalau tidak bisa ditulis, diagnosa dilewati diam-diam."""
+    for base in (
+        '/storage/emulated/0/Download/YTClipper',
+        os.path.join(os.path.expanduser('~'), 'Downloads', 'YTClipper'),
+    ):
+        try:
+            os.makedirs(base, exist_ok=True)
+            return os.path.join(base, 'ytclipper_ffmpeg_diag.log')
+        except Exception:
+            continue
+    return os.path.join(os.path.expanduser('~'), 'ytclipper_ffmpeg_diag.log')
+
+
+def _diag_log(msg):
+    """Tulis satu baris diagnosa ke ytclipper_ffmpeg_diag.log.
+    Dipakai saat resolve FFmpeg gagal, supaya di HP Yusuf bisa dibaca
+    KENAPA gagal, bukan cuma 'Belum Terdeteksi'."""
+    try:
+        line = time.strftime('%Y-%m-%d %H:%M:%S') + ' ' + str(msg) + '\n'
+        with open(_diag_path(), 'a', encoding='utf-8', errors='ignore') as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
 def _ffmpeg_works(path):
     """Tes nyata: binary harus bisa jalan dan keluar 'ffmpeg version'.
     Cek file-ada saja TIDAK cukup — binary Linux di Android akan gagal
     di sini, dan itu penyebab error yt-dlp:
-    'ffmpeg is not installed. aborting'."""
+    'ffmpeg is not installed. aborting'.
+    FIX v3: tiap hasil tes dicatat ke log diagnosa (returncode,
+    stdout/stderr 200 karakter pertama, dan exception)."""
     if not path or not os.path.isfile(path):
+        _diag_log('TEST FAIL not-a-file: %s' % (path,))
         return False
     try:
         proc = subprocess.run(
@@ -50,25 +80,34 @@ def _ffmpeg_works(path):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6
         )
         out = (proc.stdout + proc.stderr).decode('utf-8', errors='ignore')
-        return proc.returncode == 0 and 'ffmpeg version' in out.lower()
-    except Exception:
+        ok = proc.returncode == 0 and 'ffmpeg version' in out.lower()
+        _diag_log('TEST %s: %s rc=%s out=%r' % ('OK' if ok else 'FAIL', path, proc.returncode, out[:200]))
+        return ok
+    except Exception as e:
+        _diag_log('TEST EXC: %s %s: %s' % (path, type(e).__name__, e))
         return False
 
 
 def _install_ffmpeg_candidate(src, exec_dir):
     """Copy binary ke folder private app sebagai 'ffmpeg', chmod +x,
-    lalu TES jalan atau tidak. Return path kalau lolos, else None."""
+    lalu TES jalan atau tidak. Return path kalau lolos, else None.
+    FIX v3: copy gagal / tes gagal dicatat ke log diagnosa. Perhatian:
+    eksekusi dari folder data app yang bisa ditulis sering diblokir
+    SELinux/noexec di Android 10+, jadi gagal di sini belum tentu
+    berarti binary-nya rusak — lihat juga hasil DIRECT exec di log."""
     dest = os.path.join(exec_dir, 'ffmpeg')
     try:
         if os.path.lexists(dest):
             os.remove(dest)
         shutil.copy2(src, dest)
         os.chmod(dest, 0o755)
+        _diag_log('COPY OK: %s (%s B) -> %s' % (src, os.path.getsize(src), dest))
         if _ffmpeg_works(dest):
             os.environ['PATH'] = exec_dir + os.pathsep + os.environ.get('PATH', '')
             return dest
-    except Exception:
-        pass
+        _diag_log('COPY-TEST FAIL: %s (exec dari files/ mungkin diblokir SELinux/noexec)' % (dest,))
+    except Exception as e:
+        _diag_log('COPY EXC: %s -> %s %s: %s' % (src, dest, type(e).__name__, e))
     try:
         if os.path.lexists(dest):
             os.remove(dest)
@@ -78,24 +117,58 @@ def _install_ffmpeg_candidate(src, exec_dir):
 
 
 def resolve_ffmpeg_binary():
+    """FIX v3:
+    1. Coba eksekusi libffmpeg.so LANGSUNG dari nativeLibraryDir dulu
+       (tanpa copy). Di Android 10+ (target API 33) eksekusi dari folder
+       data app yang bisa ditulis (files/ffmpeg_bin/) sering diblokir
+       SELinux/noexec, padahal lib di nativeLibraryDir sudah executable
+       (diekstrak dari APK). Copy dulu = justru yang bikin tes gagal.
+    2. Kalau direct exec gagal, baru coba copy ke files/ffmpeg_bin/
+       seperti dulu (fallback).
+    3. Semua langkah dicatat ke ytclipper_ffmpeg_diag.log, supaya kalau
+       tetap 'Belum Terdeteksi', log-nya bisa dibaca dan ketahuan
+       penyebab pastinya (lib tidak ada di APK? ukuran 0? exec ditolak?)."""
+    _diag_log('=== resolve_ffmpeg_binary() mulai ===')
     exec_dir = get_android_exec_dir()
+    _diag_log('exec_dir: %s' % (exec_dir,))
 
-    # 1. Android: nativeLibraryDir/libffmpeg.so -> copy sebagai 'ffmpeg' + TES
+    # 1. Android: nativeLibraryDir/libffmpeg.so
     try:
         from jnius import autoclass
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
         ctx = PythonActivity.mActivity
         if ctx:
             native_dir = ctx.getApplicationInfo().nativeLibraryDir
+            _diag_log('nativeLibraryDir: %s' % (native_dir,))
             if native_dir:
+                try:
+                    listing = [(n, os.path.getsize(os.path.join(native_dir, n)))
+                               for n in sorted(os.listdir(native_dir))]
+                    _diag_log('nativeLibraryDir isi: %s' % (listing,))
+                except Exception as e:
+                    _diag_log('listdir nativeLibraryDir EXC %s: %s' % (type(e).__name__, e))
                 for n_name in ('libffmpeg.so', 'ffmpeg'):
                     cand = os.path.join(native_dir, n_name)
-                    if os.path.isfile(cand) and os.path.getsize(cand) > 1000000:
+                    exists = os.path.isfile(cand)
+                    size = os.path.getsize(cand) if exists else 0
+                    _diag_log('kandidat %s ada=%s size=%s' % (cand, exists, size))
+                    if exists and size > 1000000:
+                        # 1a. Direct exec dulu — tanpa copy.
+                        if _ffmpeg_works(cand):
+                            _diag_log('DIRECT OK: %s (dipakai langsung, tanpa copy)' % (cand,))
+                            os.environ['PATH'] = native_dir + os.pathsep + os.environ.get('PATH', '')
+                            return cand
+                        _diag_log('DIRECT FAIL: %s — coba copy ke %s' % (cand, exec_dir))
+                        # 1b. Fallback: copy + tes (cara lama).
                         got = _install_ffmpeg_candidate(cand, exec_dir)
                         if got:
                             return got
-    except Exception:
-        pass
+            else:
+                _diag_log('nativeLibraryDir kosong/None')
+        else:
+            _diag_log('PythonActivity.mActivity None')
+    except Exception as e:
+        _diag_log('nativeLibraryDir EXC %s: %s' % (type(e).__name__, e))
 
     # 2. Desktop / Fallback paths — copy + TES juga
     app_dir = os.path.dirname(os.path.abspath(__file__))
@@ -105,7 +178,10 @@ def resolve_ffmpeg_binary():
         os.path.join(app_dir, 'ffmpeg'),
         os.path.join(app_dir, 'assets', 'ffmpeg'),
     ):
-        if os.path.isfile(src) and os.path.getsize(src) > 1000000:
+        exists = os.path.isfile(src)
+        size = os.path.getsize(src) if exists else 0
+        _diag_log('fallback kandidat %s ada=%s size=%s' % (src, exists, size))
+        if exists and size > 1000000:
             got = _install_ffmpeg_candidate(src, exec_dir)
             if got:
                 return got
@@ -113,16 +189,19 @@ def resolve_ffmpeg_binary():
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
+        _diag_log('imageio_ffmpeg exe: %s' % (exe,))
         if exe and os.path.isfile(exe) and _ffmpeg_works(exe):
             os.environ['PATH'] = os.path.dirname(exe) + os.pathsep + os.environ.get('PATH', '')
             return exe
-    except Exception:
-        pass
+    except Exception as e:
+        _diag_log('imageio_ffmpeg EXC %s: %s' % (type(e).__name__, e))
 
     found = shutil.which('ffmpeg')
+    _diag_log('shutil.which(ffmpeg): %s' % (found,))
     if found and _ffmpeg_works(found):
         return found
 
+    _diag_log('resolve_ffmpeg_binary() GAGAL — tidak ada kandidat yang bisa dieksekusi')
     return None
 
 
@@ -2496,7 +2575,13 @@ class YTClipperProAI(App):
         if FFMPEG_BIN and not _ffmpeg_works(FFMPEG_BIN):
             FFMPEG_BIN = None
         if not FFMPEG_BIN:
-            self.log_to_ui('FFmpeg tidak terdeteksi — download file tunggal (tanpa merge).')
+            # FIX v3: jangan diam-diam turunkan resolusi. User pilih 720p/
+            # 1080p, tapi tanpa FFmpeg yt-dlp cuma bisa ambil file tunggal
+            # (max 360p di YouTube) — beri tahu SEBELUM download dimulai.
+            if fmt in ('720p', '1080p'):
+                self.log_to_ui('FFmpeg tidak terdeteksi — %s butuh FFmpeg untuk gabung video+audio. Download akan turun ke 360p file tunggal.' % (fmt,))
+            else:
+                self.log_to_ui('FFmpeg tidak terdeteksi — download file tunggal (tanpa merge).')
 
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
@@ -2604,6 +2689,15 @@ class YTClipperProAI(App):
                 pass
             Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal: {err_clean[:105]}', True, 0))
             return
+
+        # FIX v3: nama file jangan bohong — kalau yang ke-download nyatanya
+        # 360p padahal user pilih 720p, tag-nya jadi [360P], bukan [720P].
+        # (Pesan selesai sudah pakai actual_res_label dari lebar/tinggi
+        # asli, jadi tidak pernah dilabel 720p kalau nyatanya 360p.)
+        if fmt != 'm4a' and src_h:
+            target_h = {'1080p': 1080, '480p': 480}.get(fmt, 720)
+            if src_h != target_h:
+                res_tag = '[%sP]' % (src_h,)
 
         try:
             if not downloaded_file or not os.path.exists(downloaded_file):
