@@ -100,15 +100,27 @@ jobs:
         run: |
           yes | buildozer -v android debug
 
-      # FIX v2: verifikasi ini hanya PERINGATAN, bukan gagalkan job.
-      # Dulu grep gagal -> exit 1 -> job failed dan Upload APK Artifact
-      # dilewati, padahal APK sudah jadi. Sekarang APK selalu di-upload,
-      # supaya bisa dites, dan log-nya jelas kalau ffmpeg tidak ada.
+      # FIX v3: verifikasi libffmpeg.so di APK sekarang HARD FAIL.
+      # v2 sengaja warning-only supaya APK tetap di-upload, tapi itu
+      # membuat CI "success" menipu: APK tanpa libffmpeg.so lolos,
+      # di-install Yusuf, lalu FFmpeg tetap "Belum Terdeteksi".
+      # Mulai v3, kalau lib/arm64-v8a/libffmpeg.so TIDAK ada di APK,
+      # job GAGAL (exit 1) dan tidak ada APK yang di-upload.
+      # Cek permission INTERNET tetap warning-only.
       - name: Verify INTERNET Permission & FFmpeg Android Binary Inside APK
         run: |
           APK_FILE=$(ls bin/*.apk | head -n 1)
           echo "Memeriksa isi $APK_FILE..."
-          unzip -l "$APK_FILE" | grep -E "lib/arm64-v8a/libffmpeg.so" || echo "WARNING: libffmpeg.so TIDAK ada di APK — FFmpeg tidak akan jalan di HP, download akan fallback ke file tunggal."
+          echo "--- entri lib/ di APK ---"
+          unzip -l "$APK_FILE" | grep -E "lib/" || echo "(tidak ada entri lib/ sama sekali)"
+          echo "--- ---"
+          if unzip -l "$APK_FILE" | grep -q "lib/arm64-v8a/libffmpeg.so"; then
+            echo "OK: lib/arm64-v8a/libffmpeg.so ADA di APK"
+            unzip -l "$APK_FILE" | grep "lib/arm64-v8a/libffmpeg.so"
+          else
+            echo "ERROR: lib/arm64-v8a/libffmpeg.so TIDAK ada di APK — build gagal, FFmpeg tidak akan jalan di HP."
+            exit 1
+          fi
           AAPT_BIN=$(find ~/.buildozer/android/platform/android-sdk/build-tools -name aapt | head -n 1)
           if [ -n "$AAPT_BIN" ]; then
             "$AAPT_BIN" dump permissions "$APK_FILE" | grep -q "android.permission.INTERNET" && echo "INTERNET permission OK" || echo "WARNING: INTERNET permission tidak ditemukan"
@@ -119,3 +131,4 @@ jobs:
         with:
           name: YT-Clipper-Pro-AI-APK
           path: bin/*.apk
+          
