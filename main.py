@@ -370,22 +370,29 @@ class YTClipperProAI(App):
         else:
             saved_wm_text = ''
 
-        root = ScrollView(do_scroll_x=False)
-        self.main_box = BoxLayout(
-            orientation='vertical',
-            padding=[dp(15), dp(18), dp(15), dp(28)],
-            spacing=dp(13),
-            size_hint_y=None
-        )
-        self.main_box.bind(minimum_height=self.main_box.setter('height'))
+        # --- FIX v8: UI 3 tab (Klip / Gaya / Proses), minimalis. ---
+        # Layout lama satu ScrollView panjang; sekarang tiap tab punya
+        # ScrollView sendiri. Semua widget/kontrol lama tetap dibuat sama
+        # persis (nama atribut & callback tidak berubah) — hanya induk
+        # tiap kartu yang dipindah ke tab yang sesuai.
+        self._cancel_event = threading.Event()
+        self._ffmpeg_proc = None
+        self._render_fail_stderrs = []
+        self.current_tab = 'klip'
 
-        # --- HEADER ---
-        header = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(56), spacing=dp(2))
-        top_row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(32))
+        root = BoxLayout(
+            orientation='vertical',
+            padding=[dp(12), dp(10), dp(12), dp(12)],
+            spacing=dp(10)
+        )
+
+        # --- HEADER (minimalis, kecil, satu aksen merah) ---
+        header = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(44), spacing=dp(1))
+        top_row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(26))
         title_lbl = Label(
-            text='[b][color=#ff3344]YT[/color] CLIPPER PRO [color=#9b5cff]+ AI[/color][/b]',
+            text='[b][color=#ff3344]YT[/color] CLIPPER PRO[/b]',
             markup=True,
-            font_size='21sp',
+            font_size='17sp',
             halign='left',
             valign='middle'
         )
@@ -395,7 +402,7 @@ class YTClipperProAI(App):
             text='GEMINI 2.5 FLASH',
             font_size='10sp',
             bold=True,
-            color=(0.72, 0.54, 1.0, 1),
+            color=(0.60, 0.62, 0.68, 1),
             size_hint_x=None,
             width=dp(135),
             halign='right',
@@ -406,18 +413,70 @@ class YTClipperProAI(App):
         top_row.add_widget(self.model_badge)
 
         sub_lbl = Label(
-            text='Unduh YouTube & Edit Video Lokal AI Presisi Tinggi',
-            font_size='12sp',
+            text='Unduh YouTube & Edit Video Lokal AI',
+            font_size='11sp',
             color=(0.60, 0.62, 0.68, 1),
             size_hint_y=None,
-            height=dp(20),
+            height=dp(16),
             halign='left',
             valign='middle'
         )
         sub_lbl.bind(size=sub_lbl.setter('text_size'))
         header.add_widget(top_row)
         header.add_widget(sub_lbl)
-        self.main_box.add_widget(header)
+        root.add_widget(header)
+
+        # --- BAR TAB (Klip / Gaya / Proses) ---
+        tab_bar = GridLayout(cols=3, spacing=dp(6), size_hint_y=None, height=dp(40))
+        self.nav_klip_btn = RoundedButton(text='KLIP', font_size='12.5sp', bold=True, btn_color=(0.90, 0.15, 0.22, 1), radius=10)
+        self.nav_klip_btn.bind(on_press=lambda inst: self.switch_tab('klip'))
+        self.nav_gaya_btn = RoundedButton(text='GAYA', font_size='12.5sp', bold=True, btn_color=(0.17, 0.18, 0.23, 1), radius=10)
+        self.nav_gaya_btn.bind(on_press=lambda inst: self.switch_tab('gaya'))
+        self.nav_proses_btn = RoundedButton(text='PROSES', font_size='12.5sp', bold=True, btn_color=(0.17, 0.18, 0.23, 1), radius=10)
+        self.nav_proses_btn.bind(on_press=lambda inst: self.switch_tab('proses'))
+        tab_bar.add_widget(self.nav_klip_btn)
+        tab_bar.add_widget(self.nav_gaya_btn)
+        tab_bar.add_widget(self.nav_proses_btn)
+        root.add_widget(tab_bar)
+
+        # --- KONTEN TAB (hanya tab aktif yang ditampilkan) ---
+        self.tab_content = BoxLayout(orientation='vertical')
+        root.add_widget(self.tab_content)
+
+        # Tab Klip — pakai nama main_box supaya kode lama tetap jalan.
+        self.scroll_klip = ScrollView(do_scroll_x=False)
+        self.main_box = BoxLayout(
+            orientation='vertical',
+            padding=[dp(3), dp(2), dp(3), dp(10)],
+            spacing=dp(13),
+            size_hint_y=None
+        )
+        self.main_box.bind(minimum_height=self.main_box.setter('height'))
+        self.scroll_klip.add_widget(self.main_box)
+
+        # Tab Gaya
+        self.scroll_gaya = ScrollView(do_scroll_x=False)
+        self.tab_gaya_box = BoxLayout(
+            orientation='vertical',
+            padding=[dp(3), dp(2), dp(3), dp(10)],
+            spacing=dp(13),
+            size_hint_y=None
+        )
+        self.tab_gaya_box.bind(minimum_height=self.tab_gaya_box.setter('height'))
+        self.scroll_gaya.add_widget(self.tab_gaya_box)
+
+        # Tab Proses
+        self.scroll_proses = ScrollView(do_scroll_x=False)
+        self.tab_proses_box = BoxLayout(
+            orientation='vertical',
+            padding=[dp(3), dp(2), dp(3), dp(10)],
+            spacing=dp(13),
+            size_hint_y=None
+        )
+        self.tab_proses_box.bind(minimum_height=self.tab_proses_box.setter('height'))
+        self.scroll_proses.add_widget(self.tab_proses_box)
+
+        self.tab_content.add_widget(self.scroll_klip)
 
         # --- CARD 1: SUMBER VIDEO (LINK YOUTUBE ATAU FILE LOKAL) ---
         card_src = ModernCard()
@@ -482,7 +541,7 @@ class YTClipperProAI(App):
         self.box_src_local.add_widget(self.local_file_lbl)
 
         local_btn_row = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(42))
-        btn_pick_vid = RoundedButton(text='PILIH VIDEO DARI GALERI / FOLDER', font_size='11.5sp', bold=True, btn_color=(0.12, 0.56, 0.92, 1), radius=10)
+        btn_pick_vid = RoundedButton(text='PILIH VIDEO DARI GALERI / FOLDER', font_size='11.5sp', bold=True, btn_color=(0.20, 0.22, 0.28, 1), radius=10)
         btn_pick_vid.bind(on_press=self.open_local_video_picker)
         btn_clear_local = RoundedButton(text='RESET', font_size='11.5sp', bold=True, btn_color=(0.18, 0.18, 0.22, 1), radius=10, size_hint_x=0.35)
         btn_clear_local.bind(on_press=self.clear_inputs)
@@ -517,7 +576,7 @@ class YTClipperProAI(App):
         self.panel_manual = ModernCard()
         header_manual = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
         header_manual.add_widget(self.make_lbl('[b]POTONG DURASI (OPSIONAL)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
-        self.ai_prefill_lbl = Label(text='', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(95), halign='right')
+        self.ai_prefill_lbl = Label(text='', font_size='10.5sp', bold=True, color=(0.60, 0.62, 0.68, 1), size_hint_x=None, width=dp(95), halign='right')
         self.ai_prefill_lbl.bind(size=self.ai_prefill_lbl.setter('text_size'))
         header_manual.add_widget(self.ai_prefill_lbl)
         self.panel_manual.add_widget(header_manual)
@@ -541,8 +600,8 @@ class YTClipperProAI(App):
         # PANEL AI OTOMATIS
         self.panel_ai = ModernCard(bg_color=(0.12, 0.11, 0.16, 1))
         ai_top = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
-        ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & SUBTITLE[/b]', 11.5, (0.82, 0.72, 1.0, 1), 20, True))
-        zero_dl_lbl = Label(text='YT & Lokal', font_size='10.5sp', bold=True, color=(0.25, 0.92, 0.55, 1), size_hint_x=None, width=dp(85), halign='right')
+        ai_top.add_widget(self.make_lbl('[b]OTAK AI • VIRAL & SUBTITLE[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        zero_dl_lbl = Label(text='YT & Lokal', font_size='10.5sp', bold=True, color=(0.60, 0.62, 0.68, 1), size_hint_x=None, width=dp(85), halign='right')
         zero_dl_lbl.bind(size=zero_dl_lbl.setter('text_size'))
         ai_top.add_widget(zero_dl_lbl)
         self.panel_ai.add_widget(ai_top)
@@ -614,7 +673,7 @@ class YTClipperProAI(App):
             text='ANALISIS MOMEN VIRAL & SUBTITLE (AI)',
             font_size='12sp',
             bold=True,
-            btn_color=(0.54, 0.22, 0.96, 1),
+            btn_color=(0.20, 0.22, 0.28, 1),
             radius=12,
             size_hint_y=None,
             height=dp(48)
@@ -666,7 +725,7 @@ class YTClipperProAI(App):
         card_fmt.add_widget(fmt_grid)
         self.main_box.add_widget(card_fmt)
 
-        # --- CARD: ASPEK RASIO VIDEO ---
+        # --- CARD: ASPEK RASIO VIDEO (TAB GAYA) ---
         card_ratio = ModernCard()
         card_ratio.add_widget(self.make_lbl('[b]ASPEK RASIO VIDEO[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
         ratio_grid = GridLayout(cols=2, spacing=dp(10), size_hint_y=None, height=dp(88))
@@ -688,9 +747,9 @@ class YTClipperProAI(App):
             self.ratio_buttons[r_key] = r_btn
             ratio_grid.add_widget(r_btn)
         card_ratio.add_widget(ratio_grid)
-        self.main_box.add_widget(card_ratio)
+        self.tab_gaya_box.add_widget(card_ratio)
 
-        # --- CARD: SUBTITLE OTOMATIS ---
+        # --- CARD: SUBTITLE OTOMATIS (TAB GAYA) ---
         card_sub = ModernCard()
         sub_header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
         sub_header.add_widget(self.make_lbl('[b]SUBTITLE OTOMATIS (BURN-IN)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
@@ -740,9 +799,9 @@ class YTClipperProAI(App):
         )
         self.sub_preview_lbl.bind(size=self.sub_preview_lbl.setter('text_size'))
         card_sub.add_widget(self.sub_preview_lbl)
-        self.main_box.add_widget(card_sub)
+        self.tab_gaya_box.add_widget(card_sub)
 
-        # --- CARD: WATERMARK CUSTOM (TULISAN / LOGO) ---
+        # --- CARD: WATERMARK CUSTOM (TULISAN / LOGO) (TAB GAYA) ---
         card_wm = ModernCard()
         wm_header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
         wm_header.add_widget(self.make_lbl('[b]WATERMARK (TEKS / LOGO)[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
@@ -815,7 +874,7 @@ class YTClipperProAI(App):
                 text=p_txt,
                 font_size='10.5sp',
                 bold=True,
-                btn_color=(0.54, 0.22, 0.96, 1) if p_key == self.selected_wm_pos else (0.16, 0.16, 0.22, 1),
+                btn_color=(0.88, 0.16, 0.22, 1) if p_key == self.selected_wm_pos else (0.16, 0.16, 0.22, 1),
                 radius=9
             )
             p_btn.bind(on_press=lambda inst, k=p_key: self.select_wm_pos(k))
@@ -824,7 +883,7 @@ class YTClipperProAI(App):
 
         card_wm.add_widget(self.wm_detail_box)
         self.refresh_wm_ui()
-        self.main_box.add_widget(card_wm)
+        self.tab_gaya_box.add_widget(card_wm)
 
         # --- TOMBOL UTAMA ---
         self.dl_btn = RoundedButton(
@@ -839,10 +898,34 @@ class YTClipperProAI(App):
         self.dl_btn.bind(on_press=self.start_main_download)
         self.main_box.add_widget(self.dl_btn)
 
-        # --- CARD STATUS & PROGRESS ---
+        # --- TAB PROSES: STATUS & PROGRESS (progress besar + batal) ---
         self.card_status = ModernCard(bg_color=(0.09, 0.09, 0.12, 1))
-        self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(10))
+        self.card_status.add_widget(self.make_lbl('[b]PROSES[/b]', 11.5, (0.75, 0.77, 0.82, 1), 20, True))
+        self.progress_bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(18))
         self.card_status.add_widget(self.progress_bar)
+        prog_row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(20))
+        self.progress_pct_lbl = Label(
+            text='0%',
+            font_size='12sp',
+            bold=True,
+            color=(0.95, 0.95, 0.98, 1),
+            size_hint_x=None,
+            width=dp(52),
+            halign='left',
+            valign='middle'
+        )
+        self.progress_pct_lbl.bind(size=self.progress_pct_lbl.setter('text_size'))
+        self.progress_info_lbl = Label(
+            text='',
+            font_size='11sp',
+            color=(0.60, 0.62, 0.68, 1),
+            halign='right',
+            valign='middle'
+        )
+        self.progress_info_lbl.bind(size=self.progress_info_lbl.setter('text_size'))
+        prog_row.add_widget(self.progress_pct_lbl)
+        prog_row.add_widget(self.progress_info_lbl)
+        self.card_status.add_widget(prog_row)
         ffmpeg_note = 'FFmpeg Aktif' if FFMPEG_BIN else 'FFmpeg Belum Terdeteksi'
         self.status_label = Label(
             text=f'Siap ({ffmpeg_note}). Hasil di Download/YTClipper.',
@@ -855,11 +938,57 @@ class YTClipperProAI(App):
         )
         self.status_label.bind(size=self.status_label.setter('text_size'))
         self.card_status.add_widget(self.status_label)
-        self.main_box.add_widget(self.card_status)
+        # FIX v8: tombol BATALKAN — menyetel flag yang diperiksa thread
+        # pekerja (download/render); tombol mulai kembali aktif setelah
+        # batal (lihat finish_ui).
+        self.cancel_btn = RoundedButton(
+            text='BATALKAN',
+            font_size='13sp',
+            bold=True,
+            btn_color=(0.17, 0.18, 0.23, 1),
+            radius=12,
+            size_hint_y=None,
+            height=dp(48),
+            disabled=True
+        )
+        self.cancel_btn.bind(on_press=self.request_cancel)
+        self.card_status.add_widget(self.cancel_btn)
+        self.tab_proses_box.add_widget(self.card_status)
 
         self.update_badge()
-        root.add_widget(self.main_box)
         return root
+
+    # FIX v8: pindah tab (Klip / Gaya / Proses). Hanya tab aktif yang
+    # ditampilkan; tombol tab aktif berwarna merah, sisanya netral.
+    def switch_tab(self, name):
+        if name == getattr(self, 'current_tab', None):
+            return
+        self.current_tab = name
+        self.tab_content.clear_widgets()
+        if name == 'klip':
+            self.tab_content.add_widget(self.scroll_klip)
+        elif name == 'gaya':
+            self.tab_content.add_widget(self.scroll_gaya)
+        else:
+            self.tab_content.add_widget(self.scroll_proses)
+        self.nav_klip_btn.set_color((0.90, 0.15, 0.22, 1) if name == 'klip' else (0.17, 0.18, 0.23, 1))
+        self.nav_gaya_btn.set_color((0.90, 0.15, 0.22, 1) if name == 'gaya' else (0.17, 0.18, 0.23, 1))
+        self.nav_proses_btn.set_color((0.90, 0.15, 0.22, 1) if name == 'proses' else (0.17, 0.18, 0.23, 1))
+
+    # FIX v8: tombol BATALKAN di tab Proses. Menyetel flag yang diperiksa
+    # thread pekerja: progress_hook (download yt-dlp) melempar supaya
+    # download berhenti, run_ffmpeg_encode mematikan proses FFmpeg, dan
+    # loop percobaan berhenti sebelum percobaan berikutnya. File temp
+    # dibersihkan oleh blok finally yang sudah ada (prefix temp_tag).
+    def request_cancel(self, instance):
+        if not self.is_busy:
+            return
+        if getattr(self, '_cancel_event', None) is not None:
+            self._cancel_event.set()
+        self.update_status('Membatalkan... (tunggu sebentar)', False, is_live=True)
+        if hasattr(self, 'cancel_btn'):
+            self.cancel_btn.disabled = True
+            self.cancel_btn.text = 'MEMBATALKAN...'
 
     def on_start(self):
         global FFMPEG_BIN
@@ -904,10 +1033,10 @@ class YTClipperProAI(App):
             self.src_input_container.add_widget(self.box_src_yt)
             self.dl_btn.text = 'MULAI UNDUH SEKARANG'
         else:
-            self.btn_src_local.set_color((0.12, 0.56, 0.92, 1))
+            self.btn_src_local.set_color((0.88, 0.16, 0.22, 1))
             self.btn_src_yt.set_color((0.17, 0.18, 0.23, 1))
             self.src_badge_lbl.text = 'VIDEO LOKAL'
-            self.src_badge_lbl.color = (0.40, 0.82, 1.0, 1)
+            self.src_badge_lbl.color = (1.0, 0.42, 0.45, 1)
             self.src_input_container.add_widget(self.box_src_local)
             self.dl_btn.text = 'PROSES & POTONG VIDEO LOKAL'
 
@@ -921,7 +1050,7 @@ class YTClipperProAI(App):
             self.tab_ai_btn.set_color((0.14, 0.14, 0.19, 1))
             self.mode_container.add_widget(self.panel_manual)
         else:
-            self.tab_ai_btn.set_color((0.54, 0.22, 0.96, 1))
+            self.tab_ai_btn.set_color((0.90, 0.15, 0.22, 1))
             self.tab_manual_btn.set_color((0.14, 0.14, 0.19, 1))
             self.mode_container.add_widget(self.panel_ai)
 
@@ -1143,7 +1272,7 @@ class YTClipperProAI(App):
     def select_wm_pos(self, pos_key):
         self.selected_wm_pos = pos_key
         for k, btn in self.wm_pos_buttons.items():
-            btn.set_color((0.54, 0.22, 0.96, 1) if k == pos_key else (0.16, 0.16, 0.22, 1))
+            btn.set_color((0.88, 0.16, 0.22, 1) if k == pos_key else (0.16, 0.16, 0.22, 1))
         self.save_wm_settings()
 
     def refresh_wm_ui(self):
@@ -1155,13 +1284,13 @@ class YTClipperProAI(App):
             self.wm_detail_box.opacity = 0
         elif self.selected_wm_mode == 'text':
             self.wm_badge_lbl.text = 'TEKS AKTIF'
-            self.wm_badge_lbl.color = (0.25, 0.92, 0.55, 1)
+            self.wm_badge_lbl.color = (1.0, 0.42, 0.45, 1)
             self.wm_detail_box.opacity = 1
             self.wm_detail_box.add_widget(self.wm_text_input)
             self.wm_detail_box.add_widget(self.wm_pos_grid)
         elif self.selected_wm_mode == 'logo':
             self.wm_badge_lbl.text = 'LOGO AKTIF'
-            self.wm_badge_lbl.color = (0.40, 0.85, 1.0, 1)
+            self.wm_badge_lbl.color = (1.0, 0.42, 0.45, 1)
             self.wm_detail_box.opacity = 1
             self.wm_detail_box.add_widget(self.wm_logo_row)
             self.wm_detail_box.add_widget(self.wm_pos_grid)
@@ -1258,22 +1387,22 @@ class YTClipperProAI(App):
             self.sub_preview_lbl.color = (0.55, 0.58, 0.65, 1)
         elif style_key == 'viral_yellow':
             self.sub_badge_lbl.text = 'AKTIF'
-            self.sub_badge_lbl.color = (1.0, 0.88, 0.15, 1)
+            self.sub_badge_lbl.color = (1.0, 0.42, 0.45, 1)
             self.sub_preview_lbl.text = 'CONTOH GAYA VIRAL POP KUNING TEBAL'
             self.sub_preview_lbl.color = (1.0, 0.88, 0.15, 1)
         elif style_key == 'clean_white':
             self.sub_badge_lbl.text = 'AKTIF'
-            self.sub_badge_lbl.color = (0.95, 0.96, 0.99, 1)
+            self.sub_badge_lbl.color = (1.0, 0.42, 0.45, 1)
             self.sub_preview_lbl.text = 'Contoh Gaya Clean Minimal Putih Elegan'
             self.sub_preview_lbl.color = (0.95, 0.96, 0.99, 1)
         elif style_key == 'box_dark':
             self.sub_badge_lbl.text = 'AKTIF'
-            self.sub_badge_lbl.color = (0.40, 0.85, 1.0, 1)
+            self.sub_badge_lbl.color = (1.0, 0.42, 0.45, 1)
             self.sub_preview_lbl.text = '[ Contoh Gaya Box Gelap Ala Netflix ]'
             self.sub_preview_lbl.color = (0.85, 0.90, 0.98, 1)
         elif style_key == 'neon_cyber':
             self.sub_badge_lbl.text = 'AKTIF'
-            self.sub_badge_lbl.color = (0.36, 0.92, 0.95, 1)
+            self.sub_badge_lbl.color = (1.0, 0.42, 0.45, 1)
             self.sub_preview_lbl.text = 'CONTOH GAYA NEON CYBER CYAN UNGU'
             self.sub_preview_lbl.color = (0.36, 0.92, 0.95, 1)
 
@@ -1835,7 +1964,7 @@ class YTClipperProAI(App):
     def fail_ai_ui(self, msg):
         self.is_busy = False
         self.btn_analyze_ai.disabled = False
-        self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
+        self.btn_analyze_ai.set_color((0.20, 0.22, 0.28, 1))
         self.btn_analyze_ai.text = 'ANALISIS MOMEN VIRAL & SUBTITLE (AI)'
         self.progress_bar.value = 0
         self.update_status(msg, True)
@@ -1844,7 +1973,7 @@ class YTClipperProAI(App):
         try:
             self.is_busy = False
             self.btn_analyze_ai.disabled = False
-            self.btn_analyze_ai.set_color((0.54, 0.22, 0.96, 1))
+            self.btn_analyze_ai.set_color((0.20, 0.22, 0.28, 1))
             self.btn_analyze_ai.text = 'ANALISIS ULANG MOMEN VIRAL & SUBTITLE (AI)'
             self.progress_bar.value = 100
             extra_info = '' if has_full_subs else ' (Mode Chapters/Deskripsi)'
@@ -1961,21 +2090,37 @@ class YTClipperProAI(App):
             self.status_label.color = (0.40, 0.75, 1.0, 1)
 
     def progress_hook(self, d):
+        # FIX v8: batalkan download yt-dlp dari progress hook — melempar
+        # di sini membuat ydl.download() berhenti dan error-nya ditangkap
+        # loop percobaan (lihat run_ytdlp).
+        if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+            raise RuntimeError('Dibatalkan oleh pengguna.')
         if d['status'] == 'downloading':
             pct_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_percent_str', '0%')).strip()
             speed_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_speed_str', '')).strip()
+            dl_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_downloaded_bytes_str', '')).strip()
+            eta_str = re.sub(r'\x1b\[[0-9;]*m', '', d.get('_eta_str', '')).strip()
             try:
                 pct_val = float(pct_str.replace('%', ''))
             except Exception:
                 pct_val = 25
             Clock.schedule_once(lambda dt: self.set_progress(pct_val, f'Mengunduh segmen: {pct_str} ({speed_str})'))
+            info_txt = ' • '.join([s for s in (dl_str, speed_str, (f'ETA {eta_str}' if eta_str else '')) if s])
+            Clock.schedule_once(lambda dt, t=info_txt: self._set_progress_info(t))
         elif d['status'] == 'finished':
             Clock.schedule_once(lambda dt: self.set_progress(92, 'Menggabungkan & memproses media (FFmpeg)...'))
+
+    # FIX v8: label info progress (ukuran/kecepatan/ETA) di tab Proses.
+    def _set_progress_info(self, text):
+        if hasattr(self, 'progress_info_lbl'):
+            self.progress_info_lbl.text = text
 
     def set_progress(self, val, text):
         self.progress_bar.value = val
         self.status_label.text = text
         self.status_label.color = (0.40, 0.75, 1.0, 1)
+        if hasattr(self, 'progress_pct_lbl'):
+            self.progress_pct_lbl.text = f'{int(val)}%'
 
     def start_main_download(self, instance):
         start = self.start_input.text.strip()
@@ -2019,6 +2164,14 @@ class YTClipperProAI(App):
             self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
             self.dl_btn.text = 'SEDANG MEMPROSES VIDEO LOKAL...'
             self.progress_bar.value = 15
+            # FIX v8: reset flag batal, aktifkan tombol BATALKAN, dan
+            # pindah ke tab Proses supaya progress terlihat.
+            if getattr(self, '_cancel_event', None) is not None:
+                self._cancel_event.clear()
+            if hasattr(self, 'cancel_btn'):
+                self.cancel_btn.disabled = False
+                self.cancel_btn.text = 'BATALKAN'
+            self.switch_tab('proses')
             self.update_status('Memproses video lokal via FFmpeg (hemat RAM)...', False, is_live=True)
             threading.Thread(
                 target=self.run_local_video_edit,
@@ -2040,6 +2193,14 @@ class YTClipperProAI(App):
         self.dl_btn.set_color((0.35, 0.35, 0.40, 1))
         self.dl_btn.text = 'SEDANG MEMPROSES...'
         self.progress_bar.value = 10
+        # FIX v8: reset flag batal, aktifkan tombol BATALKAN, dan pindah
+        # ke tab Proses supaya progress terlihat.
+        if getattr(self, '_cancel_event', None) is not None:
+            self._cancel_event.clear()
+        if hasattr(self, 'cancel_btn'):
+            self.cancel_btn.disabled = False
+            self.cancel_btn.text = 'BATALKAN'
+        self.switch_tab('proses')
         self.update_status('Menghubungkan ke server YouTube (hemat kuota)...', False, is_live=True)
 
         threading.Thread(
@@ -2113,6 +2274,10 @@ class YTClipperProAI(App):
         ]
         last_err = ''
         for v_opts in encoder_profiles:
+            # FIX v8: jangan mulai encode kalau user sudah tekan BATALKAN.
+            if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                self._remove_partial_output(final_path)
+                return False, 'Dibatalkan oleh pengguna.'
             cmd = [
                 FFMPEG_BIN, '-y',
                 '-threads', '2',
@@ -2126,13 +2291,88 @@ class YTClipperProAI(App):
                 final_path
             ]
             try:
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+                # FIX v8: pakai Popen + communicate(timeout) supaya proses
+                # bisa dimatikan saat user membatalkan. subprocess.run
+                # memblokir sampai selesai dan tidak bisa diinterupsi.
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self._ffmpeg_proc = proc
+                stderr_b = b''
+                t_start = time.time()
+                try:
+                    while True:
+                        try:
+                            _, stderr_b = proc.communicate(timeout=1.0)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                                try:
+                                    proc.terminate()
+                                    proc.wait(timeout=5)
+                                except Exception:
+                                    try:
+                                        proc.kill()
+                                        proc.wait()
+                                    except Exception:
+                                        pass
+                                self._remove_partial_output(final_path)
+                                return False, 'Dibatalkan oleh pengguna.'
+                            if time.time() - t_start > 600:
+                                try:
+                                    proc.kill()
+                                    proc.wait()
+                                except Exception:
+                                    pass
+                                raise subprocess.TimeoutExpired(cmd, 600)
+                            continue
+                finally:
+                    self._ffmpeg_proc = None
                 if proc.returncode == 0 and os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
                     return True, ''
-                last_err = proc.stderr.decode('utf-8', errors='ignore')[-180:]
+                err_text = (stderr_b or b'').decode('utf-8', errors='ignore')
+                last_err = err_text[-180:]
+                # FIX v8: simpan stderr LENGKAP untuk log diagnosa (ditulis
+                # ke ytclipper_error.log saat render benar-benar gagal di
+                # process_video_with_effects — bukan di sini, supaya
+                # percobaan yang gagal lalu pulih (mis. ass -> drawtext)
+                # tidak meninggalkan log "gagal" yang menyesatkan).
+                if not hasattr(self, '_render_fail_stderrs'):
+                    self._render_fail_stderrs = []
+                self._render_fail_stderrs.append(err_text)
+            except subprocess.TimeoutExpired:
+                last_err = 'Render FFmpeg timeout (600 detik).'
+                if not hasattr(self, '_render_fail_stderrs'):
+                    self._render_fail_stderrs = []
+                self._render_fail_stderrs.append(last_err)
             except Exception as e:
                 last_err = str(e)
         return False, last_err
+
+    @staticmethod
+    def _remove_partial_output(path):
+        """FIX v8 (best-effort): hapus file output setengah jadi saat encode
+        dibatalkan, supaya tidak tertinggal file rusak di Download."""
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+    def _save_render_error_log(self, temp_dir):
+        """FIX v8 (best-effort): tulis stderr LENGKAP kegagalan render ke
+        ytclipper_error.log. Sebelumnya cuma 180 karakter terakhir stderr
+        yang disimpan dan pesan UI cuma 42 karakter, jadi penyebab gagal
+        (mis. filter tidak ada) tidak bisa dilacak dari HP."""
+        try:
+            errs = getattr(self, '_render_fail_stderrs', None) or []
+            if not errs:
+                return
+            path = os.path.join(temp_dir, 'ytclipper_error.log')
+            with open(path, 'w', encoding='utf-8') as lf:
+                lf.write(f'Waktu: {time.strftime("%Y-%m-%d %H:%M:%S")}\nJenis: render FFmpeg gagal\n')
+                for i, err in enumerate(errs):
+                    lf.write(f'--- percobaan {i + 1} (stderr, {len(err)} karakter) ---\n{err}\n')
+        except Exception:
+            pass
 
     def fetch_timed_subtitles(self, url, offset_sec=0, end_sec=None):
         try:
@@ -2385,15 +2625,17 @@ class YTClipperProAI(App):
         elif wm_mode == 'logo' and wm_logo_path and os.path.isfile(wm_logo_path):
             in_args.extend(['-i', wm_logo_path])
             target_logo_w = max(56, (int(out_w * 0.20) // 2) * 2)
-            fc_parts.append(f'[{next_idx}:v]scale={target_logo_w}:-2[wmlogo]')
+            fc_parts.append(f'[{next_idx}:v]scale={target_logo_w}:-2:flags=lanczos[wmlogo]')
             fc_parts.append(f'[{last_v}][wmlogo]overlay={overlay_xy}[vwm]')
             return 'vwm'
         return last_v
 
     def get_target_dimensions(self, fmt, ratio, src_w, src_h):
         base_short = 1080 if fmt == '1080p' else (480 if fmt == '480p' else 720)
-        # FIX: 9:16 Blur di 1080p terlalu berat (boxblur 1080x1920) -> OOM / force close.
+        # FIX: 9:16 Blur di 1080p terlalu berat -> OOM / force close.
         # Paksa maks 720p untuk mode Blur saja; Crop tetap boleh 1080p.
+        # (v8: boxblur sudah diganti scale, tapi batas ini tetap dipakai
+        # supaya render dua jalur bg+fg tetap aman di RAM HP.)
         if ratio == '9:16_blur':
             base_short = min(base_short, 720)
         if ratio in ('9:16_blur', '9:16_crop'):
@@ -2413,26 +2655,45 @@ class YTClipperProAI(App):
         # Caller akan menyelamatkan file mentah, bukan force close.
         if not FFMPEG_BIN or not _ffmpeg_works(FFMPEG_BIN):
             raise RuntimeError('FFmpeg tidak tersedia untuk render efek.')
+        # FIX v8: batalkan render kalau user tekan BATALKAN.
+        if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+            raise RuntimeError('Dibatalkan oleh pengguna.')
         # FIX v6: lacak apakah subtitle benar-benar terbakar. Kalau filter
         # drawtext/ass tidak ada di FFmpeg HP, subtitle dilewati diam-diam
         # oleh kode lama — sekarang dicatat di sini supaya pesan selesai
         # jujur ("(Tanpa subtitle)") dan ada peringatan di log.
         self._last_sub_burned = False
+        # FIX v8: reset penampung stderr gagal untuk render ini.
+        self._render_fail_stderrs = []
         out_w, out_h = self.get_target_dimensions(fmt, ratio, src_w, src_h)
         trim_args = ['-ss', str(s_sec), '-t', str(max(1, e_sec - s_sec))] if is_cutting else []
 
+        # FIX v8: boxblur TIDAK ADA di FFmpeg HP. Build v6.1 tidak memakai
+        # --enable-gpl, jadi configure menonaktifkan boxblur_filter
+        # (bukti build log: "Disabled boxblur_filter because not all
+        # dependencies are satisfied: gpl"). Mode Blur/16:9 selalu gagal
+        # render di HP karena filter itu — sedangkan Crop (tanpa boxblur)
+        # berhasil. Itu penyebab gagal 23:00 WIB, bukan teks subtitle
+        # (92 cue sudah terbukti lolos rantai drawtext secara lokal).
+        # Pengganti: blur latar via scale kecil-besar (downscale ke ~1/12
+        # lalu upscale kembali, cuma pakai filter scale yang pasti ada).
+        # Hasilnya latar halus/blur dan jauh lebih ringan dari boxblur
+        # (hemat RAM/CPU). Scale yang menentukan ketajaman (crop +
+        # foreground) pakai flags=lanczos supaya hasil upscale 9:16
+        # setajam YouTube; scaler default bilinear terlalu lembut.
+        # Langkah blur sengaja tetap bilinear (halus).
         if ratio == '9:16_blur':
             base_chain = (
-                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=10:1[bg];'
-                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg];'
+                f'[0:v]scale={out_w}:{out_h}:flags=lanczos:force_original_aspect_ratio=increase,crop={out_w}:{out_h},scale=trunc(iw/12/2)*2:trunc(ih/12/2)*2,scale={out_w}:{out_h}[bg];'
+                f'[0:v]scale={out_w}:{out_h}:flags=lanczos:force_original_aspect_ratio=decrease[fg];'
                 f'[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1'
             )
         elif ratio == '9:16_crop':
-            base_chain = f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1'
+            base_chain = f'[0:v]scale={out_w}:{out_h}:flags=lanczos:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1'
         elif ratio == '16:9':
             base_chain = (
-                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},boxblur=10:1[bg];'
-                f'[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg];'
+                f'[0:v]scale={out_w}:{out_h}:flags=lanczos:force_original_aspect_ratio=increase,crop={out_w}:{out_h},scale=trunc(iw/12/2)*2:trunc(ih/12/2)*2,scale={out_w}:{out_h}[bg];'
+                f'[0:v]scale={out_w}:{out_h}:flags=lanczos:force_original_aspect_ratio=decrease[fg];'
                 f'[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1'
             )
         else:
@@ -2488,6 +2749,9 @@ class YTClipperProAI(App):
             final_path
         )
         if not ok:
+            # FIX v8: tulis stderr LENGKAP ke ytclipper_error.log sebelum
+            # raise, supaya penyebab gagal bisa dibaca di HP.
+            self._save_render_error_log(temp_dir)
             raise RuntimeError(f'Render FFmpeg gagal: {err_detail[:75]}')
         return f'{out_w}x{out_h} MP4'
 
@@ -2547,6 +2811,15 @@ class YTClipperProAI(App):
                     raise RuntimeError('Gagal mengekstrak audio M4A dari video lokal.')
                 if sub_cues:
                     self.write_srt_file(sub_cues, os.path.splitext(final_path)[0] + '.srt')
+                # FIX v8: batal saat ekstraksi audio selesai — jangan laporkan
+                # sukses; hapus output (best-effort).
+                if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                    try:
+                        os.remove(final_path)
+                    except Exception:
+                        pass
+                    Clock.schedule_once(lambda dt: self.finish_ui('Dibatalkan oleh pengguna.', False, 0))
+                    return
                 saved_name = os.path.basename(final_path)
                 Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai (Audio M4A): {saved_name[:34]}', False, 100))
                 return
@@ -2588,8 +2861,12 @@ class YTClipperProAI(App):
             no_sub_note = ' (Tanpa subtitle)' if (sub_style != 'none' and (not sub_cues or not getattr(self, '_last_sub_burned', False))) else ''
             Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({actual_res}){no_sub_note}: {saved_name[:32]}', False, 100))
         except Exception as e:
-            err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
-            Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal Video Lokal: {err_clean}', True, 0))
+            # FIX v8: pembatalan bukan error — laporkan "Dibatalkan".
+            if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                Clock.schedule_once(lambda dt: self.finish_ui('Dibatalkan oleh pengguna.', False, 0))
+            else:
+                err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
+                Clock.schedule_once(lambda dt: self.finish_ui(f'Gagal Video Lokal: {err_clean}', True, 0))
         finally:
             for f in os.listdir(base_dir):
                 if f.startswith(temp_tag):
@@ -2726,6 +3003,10 @@ class YTClipperProAI(App):
         _n_profiles = len(client_profiles)
         _attempt_plan = ([(True, c) for c in client_profiles] + [(False, c) for c in client_profiles] if is_cutting else [(False, c) for c in client_profiles])
         for _attempt_no, (use_ranges, clients) in enumerate(_attempt_plan):
+            # FIX v8: berhenti sebelum percobaan berikutnya kalau dibatalkan.
+            if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                last_error = RuntimeError('Dibatalkan oleh pengguna.')
+                break
             _phase_idx = _attempt_no % _n_profiles
             ydl_opts = {
                 'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).50s.%(ext)s'),
@@ -2787,6 +3068,9 @@ class YTClipperProAI(App):
                 break
             except Exception as e:
                 last_error = e
+                # FIX v8: jangan coba jalur berikutnya kalau dibatalkan.
+                if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                    break
                 for f in os.listdir(base_dir):
                     if f.startswith(temp_tag) or f.endswith('.part') or f.endswith('.ytdl'):
                         try:
@@ -2795,6 +3079,11 @@ class YTClipperProAI(App):
                             pass
 
         if last_error is not None:
+            # FIX v8: pembatalan bukan error — laporkan "Dibatalkan", jangan
+            # tulis error log dan jangan tampilkan "Gagal".
+            if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                Clock.schedule_once(lambda dt: self.finish_ui('Dibatalkan oleh pengguna.', False, 0))
+                return
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(last_error))
             err_clean = err_clean.replace("HTTPSConnection(host='www.youtube.com', port=443): ", '')
             # FIX: simpan error LENGKAP ke file, jangan cuma 105 karakter di layar
@@ -2863,6 +3152,12 @@ class YTClipperProAI(App):
                         need_ffmpeg_trim, s_sec, e_sec, src_w, src_h, base_dir, temp_tag
                     )
                 except Exception as render_err:
+                    # FIX v8: kalau dibatalkan, jangan selamatkan klip mentah
+                    # sebagai "selesai" — laporkan batal; file temp dibersihkan
+                    # oleh blok finally di bawah.
+                    if getattr(self, '_cancel_event', None) is not None and self._cancel_event.is_set():
+                        Clock.schedule_once(lambda dt: self.finish_ui('Dibatalkan oleh pengguna.', False, 0))
+                        return
                     actual_ext = os.path.splitext(downloaded_file)[1] or '.mp4'
                     rescue_name = f'{prefix}{base_title} {res_tag}{cut_suffix} [RAW]{actual_ext}'
                     final_path = self.make_unique_path(base_dir, rescue_name)
@@ -2936,6 +3231,15 @@ class YTClipperProAI(App):
         self.dl_btn.set_color((0.90, 0.15, 0.22, 1))
         self.dl_btn.text = 'PROSES & POTONG VIDEO LOKAL' if self.source_type == 'local' else 'MULAI UNDUH SEKARANG'
         self.progress_bar.value = prog_val
+        # FIX v8: reset label persen/info dan tombol batal (tombol mulai
+        # kembali aktif setelah selesai ATAU batal).
+        if hasattr(self, 'progress_pct_lbl'):
+            self.progress_pct_lbl.text = f'{int(prog_val)}%'
+        if hasattr(self, 'progress_info_lbl'):
+            self.progress_info_lbl.text = ''
+        if hasattr(self, 'cancel_btn'):
+            self.cancel_btn.disabled = True
+            self.cancel_btn.text = 'BATALKAN'
         self.update_status(msg, is_error, is_success=not is_error)
 
 
