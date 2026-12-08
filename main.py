@@ -2583,6 +2583,37 @@ class YTClipperProAI(App):
             else:
                 self.log_to_ui('FFmpeg tidak terdeteksi — download file tunggal (tanpa merge).')
 
+        # FIX v4: yt-dlp punya cek FFmpeg sendiri untuk download klip
+        # (download_ranges = "partially") yang TIDAK melihat
+        # ydl_opts['ffmpeg_location']. FFmpegFD.available() membuat
+        # FFmpegPostProcessor() TANPA downloader, jadi ia hanya membaca
+        # ContextVar FFmpegPostProcessor._ffmpeg_location — kalau kosong,
+        # ia cari 'ffmpeg' di PATH, yang tidak ada di Android. Hasilnya:
+        # status app "FFmpeg Aktif" tapi yt-dlp abort dengan "You have
+        # requested downloading the video partially, but ffmpeg is not
+        # installed". (Kode yt-dlp sendiri mengakui ini: "Fixme: This may
+        # be wrong when --ffmpeg-location is used".)
+        # Set ContextVar di thread ini — thread yang sama dengan
+        # extract_info — supaya cek itu melihat binary kita. Kalau tetap
+        # False, jangan pakai download_ranges: download video penuh lalu
+        # potong lokal dengan FFmpeg app (need_ffmpeg_trim sudah
+        # menangani itu di bawah).
+        ytdlp_sees_ffmpeg = False
+        if FFMPEG_BIN:
+            try:
+                from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor as _FFPP
+                _FFPP._ffmpeg_location.set(FFMPEG_BIN)
+                try:
+                    from yt_dlp.downloader.external import FFmpegFD as _FFD
+                    ytdlp_sees_ffmpeg = bool(_FFD.available())
+                except Exception as _e:
+                    _diag_log('cek FFmpegFD.available() gagal: %r' % (_e,))
+                _diag_log('v4 ContextVar=%s FFmpegFD.available()=%s' % (FFMPEG_BIN, ytdlp_sees_ffmpeg))
+            except Exception as _e:
+                _diag_log('set FFmpegPostProcessor._ffmpeg_location gagal: %r' % (_e,))
+            if not ytdlp_sees_ffmpeg:
+                self.log_to_ui('yt-dlp belum melihat FFmpeg — klip di-download penuh lalu dipotong lokal.')
+
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
 
@@ -2646,7 +2677,7 @@ class YTClipperProAI(App):
                 ydl_opts['ffmpeg_location'] = os.path.dirname(FFMPEG_BIN) if os.path.basename(FFMPEG_BIN) == 'ffmpeg' else FFMPEG_BIN
                 if fmt != 'm4a':
                     ydl_opts['merge_output_format'] = 'mp4'
-                if is_cutting:
+                if is_cutting and ytdlp_sees_ffmpeg:
                     ydl_opts['download_ranges'] = download_range_func(None, [(s_sec, e_sec)])
                     ydl_opts['force_keyframes_at_cuts'] = True
             if clients is not None:
@@ -2665,7 +2696,11 @@ class YTClipperProAI(App):
                     downloaded_file = ydl.prepare_filename(info)
                     if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
                         downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
-                if FFMPEG_BIN and is_cutting:
+                # FIX v4: sudah dipotong yt-dlp hanya kalau download_ranges
+                # benar-benar dipakai (ytdlp_sees_ffmpeg). Kalau tidak,
+                # video penuh yang ke-download dan need_ffmpeg_trim di
+                # bawah yang memotong lokal dengan FFmpeg app.
+                if ytdlp_sees_ffmpeg and is_cutting:
                     already_cut_by_ydl = True
                 last_error = None
                 break
