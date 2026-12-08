@@ -515,7 +515,7 @@ class YTClipperProAI(App):
         time_grid.add_widget(start_col)
         time_grid.add_widget(end_col)
         self.panel_manual.add_widget(time_grid)
-        self.panel_manual.add_widget(self.make_lbl('Hanya segmen menit yang dipilih saja yang diunduh (hemat kuota).', 11, (0.52, 0.54, 0.60, 1), 18))
+        self.panel_manual.add_widget(self.make_lbl('Video diunduh penuh lalu dipotong otomatis di HP.', 11, (0.52, 0.54, 0.60, 1), 18))
 
         # PANEL AI OTOMATIS
         self.panel_ai = ModernCard(bg_color=(0.12, 0.11, 0.16, 1))
@@ -2611,8 +2611,19 @@ class YTClipperProAI(App):
                 _diag_log('v4 ContextVar=%s FFmpegFD.available()=%s' % (FFMPEG_BIN, ytdlp_sees_ffmpeg))
             except Exception as _e:
                 _diag_log('set FFmpegPostProcessor._ffmpeg_location gagal: %r' % (_e,))
-            if not ytdlp_sees_ffmpeg:
-                self.log_to_ui('yt-dlp belum melihat FFmpeg — klip di-download penuh lalu dipotong lokal.')
+            # FIX v5: download_ranges TIDAK PERNAH dipakai lagi, walaupun
+            # ytdlp_sees_ffmpeg True. Alasannya: begitu ranges terisi, yt-dlp
+            # memilih FFmpegFD sebagai downloader, dan FFmpegFD menyerahkan
+            # URL https YouTube langsung ke ffmpeg. FFmpeg di APK ini
+            # dibangun dengan --disable-network (build.yml), jadi ia tidak
+            # bisa membuka URL apa pun dan mati dengan "ffmpeg exited with
+            # code 8". Terbukti lokal dengan video & format yang sama
+            # (8oRyvl-Yx3w, 298+140): dengan-ranges -> FFmpegFD, tanpa
+            # ranges -> HttpFD (downloader bawaan yt-dlp). Jadi klip selalu
+            # di-download penuh lalu dipotong lokal dengan FFmpeg app
+            # (need_ffmpeg_trim di bawah, file lokal = tanpa jaringan).
+            if is_cutting:
+                self.log_to_ui('Klip di-download penuh lalu dipotong lokal di HP.')
 
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
@@ -2677,9 +2688,11 @@ class YTClipperProAI(App):
                 ydl_opts['ffmpeg_location'] = os.path.dirname(FFMPEG_BIN) if os.path.basename(FFMPEG_BIN) == 'ffmpeg' else FFMPEG_BIN
                 if fmt != 'm4a':
                     ydl_opts['merge_output_format'] = 'mp4'
-                if is_cutting and ytdlp_sees_ffmpeg:
-                    ydl_opts['download_ranges'] = download_range_func(None, [(s_sec, e_sec)])
-                    ydl_opts['force_keyframes_at_cuts'] = True
+                # FIX v5: download_ranges sengaja TIDAK dipakai (lihat atas).
+                # FFmpegFD butuh ffmpeg bernetwork; ffmpeg APK ini tidak
+                # punya (--disable-network). Tanpa ranges, yt-dlp memakai
+                # HttpFD untuk download penuh, lalu need_ffmpeg_trim
+                # memotong lokal.
             if clients is not None:
                 ydl_opts['extractor_args'] = {'youtube': {'player_client': clients}}
 
@@ -2696,12 +2709,9 @@ class YTClipperProAI(App):
                     downloaded_file = ydl.prepare_filename(info)
                     if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
                         downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
-                # FIX v4: sudah dipotong yt-dlp hanya kalau download_ranges
-                # benar-benar dipakai (ytdlp_sees_ffmpeg). Kalau tidak,
-                # video penuh yang ke-download dan need_ffmpeg_trim di
-                # bawah yang memotong lokal dengan FFmpeg app.
-                if ytdlp_sees_ffmpeg and is_cutting:
-                    already_cut_by_ydl = True
+                # FIX v5: download_ranges tidak pernah dipakai lagi, jadi
+                # already_cut_by_ydl selalu False dan need_ffmpeg_trim di
+                # bawah selalu memotong lokal dengan FFmpeg app.
                 last_error = None
                 break
             except Exception as e:
