@@ -29,16 +29,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git zip unzip python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake gettext aidl file binutils-aarch64-linux-gnu
 
-      # FIX v2 (7 Des 2026, malam):
-      # DULU: download ffmpeg-linux-arm64 (binary LINUX) -> libffmpeg.so.
-      # Binary Linux tidak bisa dieksekusi di Android.
-      # v1 patch: build NDK ke assets/ffmpeg — SALAH, Buildozer tidak
-      # memasukkan file tanpa ekstensi itu ke APK, verifikasi grep gagal.
-      # SEKARANG: build FFmpeg DARI SOURCE dengan Android NDK, lalu
-      # simpan sebagai libs/arm64-v8a/libffmpeg.so, supaya
-      # buildozer.spec (android.add_libs_arm64_v8a) memasukkannya ke
-      # lib/arm64-v8a/libffmpeg.so di APK. main.py sudah menangani
-      # jalur nativeLibraryDir itu.
+      # FIX v6 (8 Des 2026):
+      # FFmpeg lama dibangun minimalis dan itu jadi akar DUA bug:
+      # 1) --disable-network: FFmpegFD tidak bisa membuka URL YouTube ->
+      #    download per-klip gagal "ffmpeg exited with code 8" (error v4).
+      # 2) Tanpa freetype/libass: filter drawtext/ass tidak ada -> subtitle
+      #    tidak bisa dibakar ke video, dilewati diam-diam oleh aplikasi.
+      # v6 membangun 3 library tambahan untuk Android arm64 (statis) lalu
+      # FFmpeg di-link ke mereka:
+      # - OpenSSL 3.4.1 -> https/TLS (network) untuk FFmpegFD
+      # - FreeType 2.13.3 -> filter drawtext (subtitle gaya drawtext)
+      # - FriBidi 1.0.16 + libass 0.17.3 -> filter ass/subtitles (subtitle .ass)
+      # Verifikasi fitur di akhir step HARD FAIL kalau drawtext/subtitles/
+      # OpenSSL tidak ada di binary — supaya CI hijau benar-benar berarti
+      # fiturnya ada, bukan cuma file-nya ada (pelajaran dari v2).
+      # Build FFmpeg DARI SOURCE dengan Android NDK, lalu simpan sebagai
+      # libs/arm64-v8a/libffmpeg.so, supaya buildozer.spec
+      # (android.add_libs_arm64_v8a) memasukkannya ke lib/arm64-v8a/
+      # libffmpeg.so di APK. main.py sudah menangani jalur nativeLibraryDir itu.
       - name: Build Android ARM64 FFmpeg from source (NDK)
         run: |
           set -e
@@ -50,6 +58,54 @@ jobs:
           export TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64
           export TARGET=aarch64-linux-android
           export API=24
+          export ANDROID_NDK_HOME=$NDK
+          export PREFIX=/tmp/ffmpeg-deps
+          mkdir -p "$PREFIX"
+          export CC=$TOOLCHAIN/bin/$TARGET$API-clang
+          export CXX=$TOOLCHAIN/bin/$TARGET$API-clang++
+          export AR=$TOOLCHAIN/bin/llvm-ar
+          export RANLIB=$TOOLCHAIN/bin/llvm-ranlib
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          export CFLAGS="-Os -fPIC"
+          export LDFLAGS="-L$PREFIX/lib"
+
+          # --- OpenSSL 3.4.1 (TLS untuk https) ---
+          wget -q https://www.openssl.org/source/openssl-3.4.1.tar.gz -O openssl.tar.gz
+          tar -xf openssl.tar.gz
+          cd openssl-3.4.1
+          ./Configure android-arm64 -D__ANDROID_API__=24 --prefix="$PREFIX" --libdir=lib no-shared no-tests
+          make -j$(nproc) build_sw
+          make install_sw
+          cd /tmp
+
+          # --- FreeType 2.13.3 (drawtext) ---
+          wget -q https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz -O freetype.tar.gz
+          tar -xf freetype.tar.gz
+          cd freetype-2.13.3
+          ./configure --host=$TARGET --prefix="$PREFIX" --without-zlib --without-bzip2 --without-png --without-harfbuzz --disable-shared --enable-static
+          make -j$(nproc)
+          make install
+          cd /tmp
+
+          # --- FriBidi 1.0.16 (pendukung libass) ---
+          wget -q https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz -O fribidi.tar.xz
+          tar -xf fribidi.tar.xz
+          cd fribidi-1.0.16
+          ./configure --host=$TARGET --prefix="$PREFIX" --disable-shared --enable-static
+          make -j$(nproc)
+          make install
+          cd /tmp
+
+          # --- libass 0.17.3 (filter ass/subtitles) ---
+          wget -q https://github.com/libass/libass/releases/download/0.17.3/libass-0.17.3.tar.gz -O libass.tar.gz
+          tar -xf libass.tar.gz
+          cd libass-0.17.3
+          ./configure --host=$TARGET --prefix="$PREFIX" --disable-shared --enable-static --disable-fontconfig --disable-harfbuzz --disable-test --disable-profile
+          make -j$(nproc)
+          make install
+          cd /tmp
+
+          # --- FFmpeg 7.1.1 ---
           wget -q https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -O ffmpeg.tar.xz
           tar -xf ffmpeg.tar.xz
           cd ffmpeg-7.1.1
@@ -61,16 +117,19 @@ jobs:
             --cc=$TOOLCHAIN/bin/$TARGET$API-clang \
             --cxx=$TOOLCHAIN/bin/$TARGET$API-clang++ \
             --sysroot=$TOOLCHAIN/sysroot \
-            --extra-cflags="-Os -fPIC" \
+            --extra-cflags="-Os -fPIC -I$PREFIX/include" \
+            --extra-ldflags="-L$PREFIX/lib" \
+            --pkg-config-flags="--static" \
             --disable-doc --disable-debug --disable-ffplay \
             --disable-avdevice --disable-postproc \
             --enable-static --disable-shared \
+            --enable-openssl --enable-libfreetype --enable-libass \
+            --enable-protocol=https,http,tls,tcp \
             --enable-encoder=mpeg4,aac \
             --enable-decoder=h264,aac,mp3,mp4 \
-            --enable-filter=scale,crop,boxblur,overlay,format,setsar,fps \
+            --enable-filter=scale,crop,boxblur,overlay,format,setsar,fps,drawtext,ass,subtitles \
             --enable-demuxer=mp4,mov,matroska \
-            --enable-muxer=mp4,mp3 \
-            --disable-network
+            --enable-muxer=mp4,mp3
           make -j$(nproc)
           cp ffmpeg $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
           chmod +x $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
@@ -78,6 +137,21 @@ jobs:
           file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
           file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so | grep -q "ARM aarch64" || (echo "FFmpeg bukan binary Android arm64!" && exit 1)
           test $(stat -c%s $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so) -gt 5000000 || (echo "FFmpeg terlalu kecil, build gagal!" && exit 1)
+          echo "--- verifikasi fitur FFmpeg v6 (drawtext/subtitles/OpenSSL) ---"
+          FF_BIN=$GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
+          MISSING=""
+          for feat in drawtext subtitles OpenSSL; do
+            if strings "$FF_BIN" | grep -q "$feat"; then
+              echo "OK fitur: $feat"
+            else
+              echo "HILANG fitur: $feat"
+              MISSING="$MISSING $feat"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "ERROR: fitur FFmpeg hilang:$MISSING — cek configure (freetype/libass/openssl tidak ketemu)."
+            exit 1
+          fi
 
       - name: Install Buildozer & Cython
         run: |
@@ -131,4 +205,3 @@ jobs:
         with:
           name: YT-Clipper-Pro-AI-APK
           path: bin/*.apk
-          
