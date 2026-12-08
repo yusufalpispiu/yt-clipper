@@ -515,7 +515,7 @@ class YTClipperProAI(App):
         time_grid.add_widget(start_col)
         time_grid.add_widget(end_col)
         self.panel_manual.add_widget(time_grid)
-        self.panel_manual.add_widget(self.make_lbl('Video diunduh penuh lalu dipotong otomatis di HP.', 11, (0.52, 0.54, 0.60, 1), 18))
+        self.panel_manual.add_widget(self.make_lbl('Hanya segmen menit yang dipilih saja yang diunduh (hemat kuota).', 11, (0.52, 0.54, 0.60, 1), 18))
 
         # PANEL AI OTOMATIS
         self.panel_ai = ModernCard(bg_color=(0.12, 0.11, 0.16, 1))
@@ -2392,6 +2392,11 @@ class YTClipperProAI(App):
         # Caller akan menyelamatkan file mentah, bukan force close.
         if not FFMPEG_BIN or not _ffmpeg_works(FFMPEG_BIN):
             raise RuntimeError('FFmpeg tidak tersedia untuk render efek.')
+        # FIX v6: lacak apakah subtitle benar-benar terbakar. Kalau filter
+        # drawtext/ass tidak ada di FFmpeg HP, subtitle dilewati diam-diam
+        # oleh kode lama — sekarang dicatat di sini supaya pesan selesai
+        # jujur ("(Tanpa subtitle)") dan ada peringatan di log.
+        self._last_sub_burned = False
         out_w, out_h = self.get_target_dimensions(fmt, ratio, src_w, src_h)
         trim_args = ['-ss', str(s_sec), '-t', str(max(1, e_sec - s_sec))] if is_cutting else []
 
@@ -2428,6 +2433,7 @@ class YTClipperProAI(App):
                 final_path
             )
             if ok:
+                self._last_sub_burned = True
                 return f'{out_w}x{out_h} MP4'
 
         if has_cues and self.ffmpeg_has_drawtext():
@@ -2443,8 +2449,14 @@ class YTClipperProAI(App):
                     final_path
                 )
                 if ok:
+                    self._last_sub_burned = True
                     return f'{out_w}x{out_h} MP4'
 
+        # FIX v6: sampai di sini berarti subtitle tidak terbakar (filter
+        # ass/drawtext tidak ada, atau render-nya gagal). Jangan diam-diam:
+        # beri peringatan di log supaya Yusuf tahu kenapa videonya tanpa teks.
+        if has_cues:
+            self.log_to_ui('Peringatan: subtitle tidak masuk ke video — filter drawtext/ass tidak tersedia di FFmpeg HP ini.')
         in_args = [*trim_args, '-i', downloaded_file]
         fc_parts = [f'{base_chain}[vbase]']
         final_v = self.append_watermark_filter(in_args, fc_parts, 'vbase', wm_cfg, out_w, out_h, temp_dir, temp_tag)
@@ -2552,7 +2564,7 @@ class YTClipperProAI(App):
                 self.write_srt_file(sub_cues, os.path.splitext(final_path)[0] + '.srt')
 
             saved_name = os.path.basename(final_path)
-            no_sub_note = ' (Tanpa subtitle)' if (sub_style != 'none' and not sub_cues) else ''
+            no_sub_note = ' (Tanpa subtitle)' if (sub_style != 'none' and (not sub_cues or not getattr(self, '_last_sub_burned', False))) else ''
             Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({actual_res}){no_sub_note}: {saved_name[:32]}', False, 100))
         except Exception as e:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
@@ -2611,19 +2623,13 @@ class YTClipperProAI(App):
                 _diag_log('v4 ContextVar=%s FFmpegFD.available()=%s' % (FFMPEG_BIN, ytdlp_sees_ffmpeg))
             except Exception as _e:
                 _diag_log('set FFmpegPostProcessor._ffmpeg_location gagal: %r' % (_e,))
-            # FIX v5: download_ranges TIDAK PERNAH dipakai lagi, walaupun
-            # ytdlp_sees_ffmpeg True. Alasannya: begitu ranges terisi, yt-dlp
-            # memilih FFmpegFD sebagai downloader, dan FFmpegFD menyerahkan
-            # URL https YouTube langsung ke ffmpeg. FFmpeg di APK ini
-            # dibangun dengan --disable-network (build.yml), jadi ia tidak
-            # bisa membuka URL apa pun dan mati dengan "ffmpeg exited with
-            # code 8". Terbukti lokal dengan video & format yang sama
-            # (8oRyvl-Yx3w, 298+140): dengan-ranges -> FFmpegFD, tanpa
-            # ranges -> HttpFD (downloader bawaan yt-dlp). Jadi klip selalu
-            # di-download penuh lalu dipotong lokal dengan FFmpeg app
-            # (need_ffmpeg_trim di bawah, file lokal = tanpa jaringan).
-            if is_cutting:
-                self.log_to_ui('Klip di-download penuh lalu dipotong lokal di HP.')
+            # FIX v6: download_ranges dipakai lagi, tapi dengan pengaman
+            # dua fase (lihat loop di bawah). Fase 1 hemat kuota via
+            # FFmpegFD — butuh ffmpeg bernetwork (build.yml v6: openssl).
+            # Kalau ffmpeg HP masih yang lama (tanpa network), fase 1
+            # gagal dan fase 2 mengambil alih: download penuh + potong
+            # lokal (perilaku v5). Pesan di bawah hanya muncul kalau
+            # fase 2 benar-benar dipakai.
 
         base_dir = '/storage/emulated/0/Download/YTClipper' if platform == 'android' else os.path.expanduser('~/Downloads/YTClipper')
         os.makedirs(base_dir, exist_ok=True)
@@ -2671,7 +2677,15 @@ class YTClipperProAI(App):
         last_error = None
         already_cut_by_ydl = False
 
-        for idx, clients in enumerate(client_profiles):
+        # FIX v6: dua fase dalam satu loop. Fase 1 (hemat kuota): download
+        # per-klip via download_ranges di semua jalur — butuh ffmpeg
+        # bernetwork (build.yml v6: openssl). Fase 2 (pengaman, perilaku
+        # v5): kalau semua jalur gagal di fase 1 (mis. ffmpeg lama tanpa
+        # network), ulangi TANPA ranges: download penuh lalu potong lokal.
+        _n_profiles = len(client_profiles)
+        _attempt_plan = ([(True, c) for c in client_profiles] + [(False, c) for c in client_profiles] if is_cutting else [(False, c) for c in client_profiles])
+        for _attempt_no, (use_ranges, clients) in enumerate(_attempt_plan):
+            _phase_idx = _attempt_no % _n_profiles
             ydl_opts = {
                 'outtmpl': os.path.join(base_dir, f'{temp_tag}%(title).50s.%(ext)s'),
                 'noplaylist': True,
@@ -2688,17 +2702,17 @@ class YTClipperProAI(App):
                 ydl_opts['ffmpeg_location'] = os.path.dirname(FFMPEG_BIN) if os.path.basename(FFMPEG_BIN) == 'ffmpeg' else FFMPEG_BIN
                 if fmt != 'm4a':
                     ydl_opts['merge_output_format'] = 'mp4'
-                # FIX v5: download_ranges sengaja TIDAK dipakai (lihat atas).
-                # FFmpegFD butuh ffmpeg bernetwork; ffmpeg APK ini tidak
-                # punya (--disable-network). Tanpa ranges, yt-dlp memakai
-                # HttpFD untuk download penuh, lalu need_ffmpeg_trim
-                # memotong lokal.
+                if use_ranges and ytdlp_sees_ffmpeg:
+                    ydl_opts['download_ranges'] = download_range_func(None, [(s_sec, e_sec)])
+                    ydl_opts['force_keyframes_at_cuts'] = True
             if clients is not None:
                 ydl_opts['extractor_args'] = {'youtube': {'player_client': clients}}
 
             try:
-                if idx > 0:
-                    self.log_to_ui(f'Mencoba jalur alternatif YouTube (#{idx + 1})...')
+                if _attempt_no == _n_profiles and is_cutting:
+                    self.log_to_ui('Download per-klip gagal — coba download penuh lalu potong lokal.')
+                if _phase_idx > 0:
+                    self.log_to_ui(f'Mencoba jalur alternatif YouTube (#{_phase_idx + 1})...')
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     if fmt != 'm4a' and info:
@@ -2709,9 +2723,12 @@ class YTClipperProAI(App):
                     downloaded_file = ydl.prepare_filename(info)
                     if fmt != 'm4a' and not downloaded_file.endswith('.mp4') and os.path.exists(os.path.splitext(downloaded_file)[0] + '.mp4'):
                         downloaded_file = os.path.splitext(downloaded_file)[0] + '.mp4'
-                # FIX v5: download_ranges tidak pernah dipakai lagi, jadi
-                # already_cut_by_ydl selalu False dan need_ffmpeg_trim di
-                # bawah selalu memotong lokal dengan FFmpeg app.
+                # FIX v6: sudah dipotong yt-dlp hanya kalau fase ranges
+                # yang berhasil (use_ranges + ytdlp_sees_ffmpeg). Kalau
+                # fase penuh yang berhasil, need_ffmpeg_trim di bawah
+                # yang memotong lokal dengan FFmpeg app.
+                if use_ranges and ytdlp_sees_ffmpeg and is_cutting:
+                    already_cut_by_ydl = True
                 last_error = None
                 break
             except Exception as e:
@@ -2835,7 +2852,7 @@ class YTClipperProAI(App):
                 shutil.move(downloaded_file, final_path)
 
             saved_name = os.path.basename(final_path)
-            no_sub_note = ' (Tanpa subtitle)' if (sub_style != 'none' and not sub_cues and fmt != 'm4a') else ''
+            no_sub_note = ' (Tanpa subtitle)' if (sub_style != 'none' and fmt != 'm4a' and (not sub_cues or not getattr(self, '_last_sub_burned', False))) else ''
             Clock.schedule_once(lambda dt: self.finish_ui(f'Selesai ({actual_res_label}){no_sub_note}: {saved_name[:34]}', False, 100))
         except Exception as e:
             err_clean = re.sub(r'\x1b\[[0-9;]*m', '', str(e))[:105]
