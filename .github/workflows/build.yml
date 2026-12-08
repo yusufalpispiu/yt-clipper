@@ -33,14 +33,31 @@ jobs:
       # FFmpeg lama dibangun minimalis dan itu jadi akar DUA bug:
       # 1) --disable-network: FFmpegFD tidak bisa membuka URL YouTube ->
       #    download per-klip gagal "ffmpeg exited with code 8" (error v4).
-      # 2) Tanpa freetype/libass: filter drawtext/ass tidak ada -> subtitle
+      # 2) Tanpa freetype: filter drawtext tidak ada -> subtitle
       #    tidak bisa dibakar ke video, dilewati diam-diam oleh aplikasi.
-      # v6 membangun 3 library tambahan untuk Android arm64 (statis) lalu
+      # v6 membangun 2 library tambahan untuk Android arm64 (statis) lalu
       # FFmpeg di-link ke mereka:
       # - OpenSSL 3.4.1 -> https/TLS (network) untuk FFmpegFD
-      # - FreeType 2.13.3 -> filter drawtext (subtitle gaya drawtext)
-      # - FriBidi 1.0.16 + libass 0.17.3 -> filter ass/subtitles (subtitle .ass)
-      # Verifikasi fitur di akhir step HARD FAIL kalau drawtext/subtitles/
+      # - FreeType 2.13.3 -> filter drawtext (subtitle dibakar via drawtext
+      #   dengan font sistem HP, mis. /system/fonts/Roboto-Bold.ttf —
+      #   aplikasi sudah mencari font itu sendiri di make_drawtext_font_opt)
+      # CATATAN (8 Des 2026, validasi lokal): libass SENGAJA tidak dipakai.
+      # libass 0.17 wajib harfbuzz (tanpa --disable-harfbuzz) DAN wajib
+      # font provider — tanpa fontconfig ia gagal configure ("No system
+      # font provider!"). Fontconfig butuh expat + fonts.conf yang menunjuk
+      # /system/fonts + perubahan aplikasi, terlalu berat. drawtext saja
+      # sudah membakar subtitle (4 gaya aplikasi: viral_yellow,
+      # clean_white, box_dark, neon_cyber) dan aplikasi otomatis jatuh ke
+      # drawtext kalau filter ass tidak ada (ffmpeg_has_ass() False).
+      # Tapi HARFBUZZ tetap wajib: di FFmpeg 7.1 filter drawtext bergantung
+      # pada libfreetype DAN libharfbuzz (drawtext_filter_deps). Tanpa
+      # --enable-libharfbuzz, filter drawtext tidak dibangun sama sekali.
+      # HarfBuzz dibangun via Meson (rilis 10.x/11.x tanpa autotools).
+      # Juga: configure FFmpeg saat cross-compile mencari pkg-config
+      # bernama "<cross-prefix>pkg-config" (tidak ada) lalu memakai
+      # "false" — jadi harus pakai --pkg-config=pkg-config eksplisit,
+      # kalau tidak freetype/harfbuzz "not found using pkg-config".
+      # Verifikasi fitur di akhir step HARD FAIL kalau drawtext/OpenSSL
       # OpenSSL tidak ada di binary — supaya CI hijau benar-benar berarti
       # fiturnya ada, bukan cuma file-nya ada (pelajaran dari v2).
       # Build FFmpeg DARI SOURCE dengan Android NDK, lalu simpan sebagai
@@ -53,19 +70,34 @@ jobs:
           mkdir -p libs/arm64-v8a
           cd /tmp
           wget -q https://dl.google.com/android/repository/android-ndk-r25b-linux.zip -O ndk.zip
-          unzip -q ndk.zip
+          unzip -q -o ndk.zip
           export NDK=/tmp/android-ndk-r25b
           export TOOLCHAIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64
+          # FIX v6.1 (lanjut): OpenSSL ./Configure mencari "clang" polos di
+          # $PATH di bawah direktori NDK (bukan CC lengkap). Tanpa ini ia
+          # jatuh ke cabang gcc dan mati "no NDK aarch64-linux-android-gcc
+          # on $PATH" — NDK r25b sudah tidak punya gcc sama sekali.
+          export PATH=$TOOLCHAIN/bin:$PATH
           export TARGET=aarch64-linux-android
           export API=24
           export ANDROID_NDK_HOME=$NDK
+          # FIX v6.1: OpenSSL 3.4.1 ./Configure android-arm64 membaca
+          # ANDROID_NDK_ROOT, bukan ANDROID_NDK_HOME — tanpa ini Configure
+          # gagal cepat ("$ANDROID_NDK_ROOT is not defined", exit 2),
+          # persis seperti 2 run CI yang gagal ~42 detik.
+          export ANDROID_NDK_ROOT=$NDK
           export PREFIX=/tmp/ffmpeg-deps
           mkdir -p "$PREFIX"
           export CC=$TOOLCHAIN/bin/$TARGET$API-clang
           export CXX=$TOOLCHAIN/bin/$TARGET$API-clang++
           export AR=$TOOLCHAIN/bin/llvm-ar
           export RANLIB=$TOOLCHAIN/bin/llvm-ranlib
-          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          # FIX v6.1 (lanjut 2): PKG_CONFIG_LIBDIR (bukan PATH) supaya
+          # pkg-config TIDAK bocor ke library host. Dengan PATH, configure
+          # FreeType menemukan brotli host (/usr/include/brotli) lalu
+          # gagal compile karena cross-compiler tidak melihat header host
+          # itu. LIBDIR mengganti path default pkg-config sepenuhnya.
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
           export CFLAGS="-Os -fPIC"
           export LDFLAGS="-L$PREFIX/lib"
 
@@ -82,27 +114,38 @@ jobs:
           wget -q https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz -O freetype.tar.gz
           tar -xf freetype.tar.gz
           cd freetype-2.13.3
-          ./configure --host=$TARGET --prefix="$PREFIX" --without-zlib --without-bzip2 --without-png --without-harfbuzz --disable-shared --enable-static
+          ./configure --host=$TARGET --prefix="$PREFIX" --without-zlib --without-bzip2 --without-png --without-harfbuzz --without-brotli --disable-shared --enable-static
           make -j$(nproc)
           make install
           cd /tmp
 
-          # --- FriBidi 1.0.16 (pendukung libass) ---
-          wget -q https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz -O fribidi.tar.xz
-          tar -xf fribidi.tar.xz
-          cd fribidi-1.0.16
-          ./configure --host=$TARGET --prefix="$PREFIX" --disable-shared --enable-static
-          make -j$(nproc)
-          make install
-          cd /tmp
+          # --- HarfBuzz 10.2.0 (wajib untuk filter drawtext FFmpeg 7.1 —
+          # Rilis 10.x/11.x hanya Meson, tanpa autotools configure, jadi
+          # pakai Meson + Ninja via pip dan cross file Android. Cross file
+          # TIDAK boleh berisi sys_root: Meson menempelkan sysroot ke
+          # path pkg-config sehingga freetype tidak ketemu ("ft2build.h
+          # file not found"). Clang NDK sudah tahu sysroot-nya sendiri.) ---
+          python3 -m pip install --quiet meson ninja
+          wget -q https://github.com/harfbuzz/harfbuzz/releases/download/10.2.0/harfbuzz-10.2.0.tar.xz -O harfbuzz.tar.xz
+          tar -xf harfbuzz.tar.xz
+          cat > /tmp/android-cross.txt << EOF
+          [binaries]
+          c = 'aarch64-linux-android24-clang'
+          cpp = 'aarch64-linux-android24-clang++'
+          ar = 'llvm-ar'
+          ranlib = 'llvm-ranlib'
+          strip = 'llvm-strip'
+          pkg-config = 'pkg-config'
 
-          # --- libass 0.17.3 (filter ass/subtitles) ---
-          wget -q https://github.com/libass/libass/releases/download/0.17.3/libass-0.17.3.tar.gz -O libass.tar.gz
-          tar -xf libass.tar.gz
-          cd libass-0.17.3
-          ./configure --host=$TARGET --prefix="$PREFIX" --disable-shared --enable-static --disable-fontconfig --disable-harfbuzz --disable-test --disable-profile
-          make -j$(nproc)
-          make install
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+          meson setup harfbuzz-10.2.0 hb-build --cross-file /tmp/android-cross.txt --prefix="$PREFIX" --libdir=lib --default-library=static --buildtype=release -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dicu=disabled -Dgraphite2=disabled -Dfreetype=enabled -Dtests=disabled -Ddocs=disabled -Dutilities=disabled -Dintrospection=disabled
+          ninja -C hb-build
+          ninja -C hb-build install
           cd /tmp
 
           # --- FFmpeg 7.1.1 ---
@@ -119,15 +162,16 @@ jobs:
             --sysroot=$TOOLCHAIN/sysroot \
             --extra-cflags="-Os -fPIC -I$PREFIX/include" \
             --extra-ldflags="-L$PREFIX/lib" \
+            --pkg-config=pkg-config \
             --pkg-config-flags="--static" \
             --disable-doc --disable-debug --disable-ffplay \
             --disable-avdevice --disable-postproc \
             --enable-static --disable-shared \
-            --enable-openssl --enable-libfreetype --enable-libass \
+            --enable-openssl --enable-libfreetype --enable-libharfbuzz \
             --enable-protocol=https,http,tls,tcp \
             --enable-encoder=mpeg4,aac \
             --enable-decoder=h264,aac,mp3,mp4 \
-            --enable-filter=scale,crop,boxblur,overlay,format,setsar,fps,drawtext,ass,subtitles \
+            --enable-filter=scale,crop,boxblur,overlay,format,setsar,fps,drawtext \
             --enable-demuxer=mp4,mov,matroska \
             --enable-muxer=mp4,mp3
           make -j$(nproc)
@@ -137,10 +181,10 @@ jobs:
           file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
           file $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so | grep -q "ARM aarch64" || (echo "FFmpeg bukan binary Android arm64!" && exit 1)
           test $(stat -c%s $GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so) -gt 5000000 || (echo "FFmpeg terlalu kecil, build gagal!" && exit 1)
-          echo "--- verifikasi fitur FFmpeg v6 (drawtext/subtitles/OpenSSL) ---"
+          echo "--- verifikasi fitur FFmpeg v6 (drawtext/OpenSSL) ---"
           FF_BIN=$GITHUB_WORKSPACE/libs/arm64-v8a/libffmpeg.so
           MISSING=""
-          for feat in drawtext subtitles OpenSSL; do
+          for feat in drawtext OpenSSL; do
             if strings "$FF_BIN" | grep -q "$feat"; then
               echo "OK fitur: $feat"
             else
@@ -149,7 +193,7 @@ jobs:
             fi
           done
           if [ -n "$MISSING" ]; then
-            echo "ERROR: fitur FFmpeg hilang:$MISSING — cek configure (freetype/libass/openssl tidak ketemu)."
+            echo "ERROR: fitur FFmpeg hilang:$MISSING — cek configure (freetype/openssl tidak ketemu)."
             exit 1
           fi
 
